@@ -675,15 +675,9 @@ func captureServerConfig() *BackupServerConfig {
 			if strings.Contains(trimmed, "\"1\"") {
 				cfg.LobbyConnectOnly = true
 			}
-		} else if strings.HasPrefix(trimmed, "sv_steamgroup") {
-			// Extract value between quotes
-			start := strings.Index(trimmed, "\"")
-			end := strings.LastIndex(trimmed, "\"")
-			if start != -1 && end > start {
-				cfg.SteamGroup = trimmed[start+1 : end]
-			}
 		}
 	}
+	cfg.SteamGroup = ExtractServerSteamGroup(content)
 	cfg.CustomConfig = ExtractServerCustomConfig(content)
 
 	return cfg
