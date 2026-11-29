@@ -1,3 +1,14 @@
+export const normalizeSteamGroup = (value: string): string | null => {
+  // Check the alphabet first so trim() can only remove ordinary ASCII spaces.
+  if (/[^0-9, ]/.test(value)) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+
+  const ids = trimmed.split(',').map(id => id.trim());
+  if (ids.some(id => !id || id.includes(' '))) return null;
+  return ids.join(',');
+};
+
 export interface CustomConfigEntry {
   id: string;
   comments: string[];
