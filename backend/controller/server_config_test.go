@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"l4d2-manager-next/consts"
 	"l4d2-manager-next/logic"
+	"l4d2-manager-next/middlewares"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -141,6 +142,127 @@ func TestGetServerConfigMasksSteamGroupForGuest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServerConfigSteamGroupRoundTrip(t *testing.T) {
+	store := setupAuthControllerStore(t)
+	guest, err := store.Create(logic.CreateAuthCodeRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldGamePath := consts.GamePath
+	consts.GamePath = t.TempDir()
+	t.Cleanup(func() { consts.GamePath = oldGamePath })
+	cfgDir := filepath.Join(consts.GamePath, "cfg")
+	if err := os.MkdirAll(cfgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	configNames := []string{"server.cfg", "server.cfg.60tick"}
+	for _, name := range configNames {
+		if err := os.WriteFile(filepath.Join(cfgDir, name), []byte("hostname test\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	serverConfig := router.Group("/server-config", middlewares.Auth())
+	serverConfig.POST("/get", GetServerConfig)
+	serverConfig.POST("/update", UpdateServerConfig)
+	admin := logic.AdministratorPassword()
+	request := func(path, credential string, payload *UpdateServerConfigRequest) *httptest.ResponseRecorder {
+		t.Helper()
+		var body []byte
+		if payload != nil {
+			var err error
+			body, err = json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		req := httptest.NewRequest(http.MethodPost, "/server-config/"+path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+credential)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s: status %d, body %s", path, response.Code, response.Body)
+		}
+		return response
+	}
+	read := func(credential, want string) ServerConfigResponse {
+		t.Helper()
+		raw := request("get", credential, nil)
+		var response ServerConfigResponse
+		if err := json.Unmarshal(raw.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.SteamGroup != want {
+			t.Fatalf("steam_group = %q, want %q", response.SteamGroup, want)
+		}
+		if credential == guest.Code {
+			for _, id := range []string{"12345", "67890"} {
+				if strings.Contains(raw.Body.String(), id) {
+					t.Fatalf("guest response leaked Steam group %s", id)
+				}
+			}
+		}
+		return response
+	}
+	checkFiles := func(wantDirective string) {
+		t.Helper()
+		for _, name := range configNames {
+			content, err := os.ReadFile(filepath.Join(cfgDir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var found string
+			for _, line := range strings.Split(string(content), "\n") {
+				if strings.HasPrefix(line, "sv_steamgroup ") {
+					if found != "" {
+						t.Fatalf("%s contains duplicate sv_steamgroup directives", name)
+					}
+					found = line
+				}
+			}
+			if found != wantDirective {
+				t.Fatalf("%s: directive = %q, want %q", name, found, wantDirective)
+			}
+		}
+	}
+
+	const groups = "12345,67890"
+	read(admin, "")
+	request("update", admin, &UpdateServerConfigRequest{SteamGroup: groups})
+	checkFiles("sv_steamgroup \"12345,67890\"")
+	current := read(admin, groups)
+	read(guest.Code, serverConfigValueMask)
+
+	// The page resends the fetched configuration when only the matching switch changes.
+	form := UpdateServerConfigRequest{
+		Hidden:           current.Hidden,
+		LobbyConnectOnly: true,
+		SteamGroup:       current.SteamGroup,
+		CustomConfig:     current.CustomConfig,
+	}
+	request("update", admin, &form)
+	if !read(admin, groups).LobbyConnectOnly {
+		t.Fatal("matching switch did not change")
+	}
+	checkFiles("sv_steamgroup \"12345,67890\"")
+	read(guest.Code, serverConfigValueMask)
+
+	form.SteamGroup = "12345"
+	request("update", admin, &form)
+	read(admin, "12345")
+	read(guest.Code, serverConfigValueMask)
+	checkFiles("sv_steamgroup \"12345\"")
+
+	form.SteamGroup = ""
+	request("update", admin, &form)
+	read(admin, "")
+	read(guest.Code, "")
+	checkFiles("")
 }
 
 func TestUpdateServerConfigNormalizesCommentsAndSyncsTickFiles(t *testing.T) {

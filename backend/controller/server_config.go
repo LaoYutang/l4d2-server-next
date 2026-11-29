@@ -65,6 +65,7 @@ func GetServerConfig(c *gin.Context) {
 	lines := strings.Split(content, "\n")
 	resp.CustomConfig = logic.ExtractServerCustomConfig(content)
 	resp.FixedConfig = logic.ExtractRedactedServerFixedConfig(content)
+	resp.SteamGroup = maskSteamGroupForResponse(c, logic.ExtractServerSteamGroup(content))
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -92,15 +93,8 @@ func GetServerConfig(c *gin.Context) {
 					resp.LobbyConnectOnly = false
 				}
 			}
-		} else if strings.HasPrefix(trimmed, "sv_steamgroup") {
-			re := regexp.MustCompile(`"(\d+)"`)
-			matches := re.FindStringSubmatch(trimmed)
-			if len(matches) > 1 {
-				resp.SteamGroup = matches[1]
-			}
 		}
 	}
-	resp.SteamGroup = maskSteamGroupForResponse(c, resp.SteamGroup)
 
 	c.JSON(http.StatusOK, resp)
 }
