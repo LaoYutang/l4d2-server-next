@@ -157,9 +157,9 @@ func TestServerConfigSteamGroupRoundTrip(t *testing.T) {
 	if err := os.MkdirAll(cfgDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	configNames := []string{"server.cfg", "server.cfg.60tick"}
+	configNames := []string{"server.cfg", "server.cfg.30tick", "server.cfg.60tick", "server.cfg.100tick", "server.cfg.128tick"}
 	for _, name := range configNames {
-		if err := os.WriteFile(filepath.Join(cfgDir, name), []byte("hostname test\n"), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(cfgDir, name), []byte("hostname "+name+"\n"), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -170,7 +170,7 @@ func TestServerConfigSteamGroupRoundTrip(t *testing.T) {
 	serverConfig.POST("/get", GetServerConfig)
 	serverConfig.POST("/update", UpdateServerConfig)
 	admin := logic.AdministratorPassword()
-	request := func(path, credential string, payload *UpdateServerConfigRequest) *httptest.ResponseRecorder {
+	request := func(path, credential string, payload any, wantStatus int) *httptest.ResponseRecorder {
 		t.Helper()
 		var body []byte
 		if payload != nil {
@@ -185,14 +185,14 @@ func TestServerConfigSteamGroupRoundTrip(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+credential)
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, req)
-		if response.Code != http.StatusOK {
-			t.Fatalf("%s: status %d, body %s", path, response.Code, response.Body)
+		if response.Code != wantStatus {
+			t.Fatalf("%s: status %d, want %d, body %s", path, response.Code, wantStatus, response.Body)
 		}
 		return response
 	}
 	read := func(credential, want string) ServerConfigResponse {
 		t.Helper()
-		raw := request("get", credential, nil)
+		raw := request("get", credential, nil, http.StatusOK)
 		var response ServerConfigResponse
 		if err := json.Unmarshal(raw.Body.Bytes(), &response); err != nil {
 			t.Fatal(err)
@@ -231,38 +231,70 @@ func TestServerConfigSteamGroupRoundTrip(t *testing.T) {
 		}
 	}
 
-	const groups = "12345,67890"
+	const groups = "0067890,12345,0067890"
+	const directive = `sv_steamgroup "` + groups + `"`
 	read(admin, "")
-	request("update", admin, &UpdateServerConfigRequest{SteamGroup: groups})
-	checkFiles("sv_steamgroup \"12345,67890\"")
+	request("update", admin, map[string]string{"steam_group": "  0067890  , 12345, 0067890 "}, http.StatusOK)
+	checkFiles(directive)
 	current := read(admin, groups)
 	read(guest.Code, serverConfigValueMask)
 
-	// The page resends the fetched configuration when only the matching switch changes.
-	form := UpdateServerConfigRequest{
-		Hidden:           current.Hidden,
-		LobbyConnectOnly: true,
-		SteamGroup:       current.SteamGroup,
-		CustomConfig:     current.CustomConfig,
+	before := make(map[string][]byte)
+	for _, name := range configNames {
+		content, err := os.ReadFile(filepath.Join(cfgDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[name] = content
 	}
-	request("update", admin, &form)
+	const formatError = "Steam 组 ID 格式无效，请输入数字 ID，多个 ID 用英文逗号分隔，留空可清除"
+	for _, invalid := range []any{
+		"12，34", "１２３", "12.34", "12;34", "12a", "+12", "1 2",
+		",12", "12,", "12,,34", "12,  ,34", "\t", "12,\t34", "12\n", "12\r\n", "\u00a012",
+		nil, 123, true, []string{"12"},
+	} {
+		response := request("update", admin, map[string]any{"steam_group": invalid, "hidden": true}, http.StatusBadRequest)
+		if response.Body.String() != formatError {
+			t.Fatalf("steam_group %#v: got error %q, want %q", invalid, response.Body, formatError)
+		}
+		for _, name := range configNames {
+			got, err := os.ReadFile(filepath.Join(cfgDir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, before[name]) {
+				t.Fatalf("steam_group %#v changed %s", invalid, name)
+			}
+		}
+	}
+
+	// The page resends the fetched configuration when only the matching switch changes.
+	form := map[string]any{
+		"hidden":             current.Hidden,
+		"lobby_connect_only": true,
+		"steam_group":        current.SteamGroup,
+		"custom_config":      current.CustomConfig,
+	}
+	request("update", admin, form, http.StatusOK)
 	if !read(admin, groups).LobbyConnectOnly {
 		t.Fatal("matching switch did not change")
 	}
-	checkFiles("sv_steamgroup \"12345,67890\"")
+	checkFiles(directive)
 	read(guest.Code, serverConfigValueMask)
 
-	form.SteamGroup = "12345"
-	request("update", admin, &form)
+	form["steam_group"] = "12345"
+	request("update", admin, form, http.StatusOK)
 	read(admin, "12345")
 	read(guest.Code, serverConfigValueMask)
 	checkFiles("sv_steamgroup \"12345\"")
 
-	form.SteamGroup = ""
-	request("update", admin, &form)
-	read(admin, "")
-	read(guest.Code, "")
-	checkFiles("")
+	for _, clear := range []map[string]string{{"steam_group": "   "}, {"steam_group": ""}, {}} {
+		request("update", admin, form, http.StatusOK)
+		request("update", admin, clear, http.StatusOK)
+		read(admin, "")
+		read(guest.Code, "")
+		checkFiles("")
+	}
 }
 
 func TestUpdateServerConfigNormalizesCommentsAndSyncsTickFiles(t *testing.T) {

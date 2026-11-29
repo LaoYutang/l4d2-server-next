@@ -61,12 +61,20 @@
             </div>
 
             <div class="flex flex-col gap-2">
-              <span class="text-gray-700 dark:text-gray-300">Steam 组 ID (sv_steamgroup)</span>
-              <a-input
+              <label for="steam-group" class="text-gray-700 dark:text-gray-300">Steam 组 ID (sv_steamgroup)</label>
+              <a-textarea
+                id="steam-group"
                 v-model:value="form.steam_group"
                 placeholder="多个 ID 用英文逗号分隔，留空则删除"
+                :auto-size="{ minRows: 1, maxRows: 3 }"
                 :disabled="!isAdmin"
+                :status="steamGroupInvalid ? 'error' : undefined"
+                :aria-invalid="steamGroupInvalid"
+                :aria-describedby="steamGroupInvalid ? 'steam-group-error' : undefined"
               />
+              <span v-if="steamGroupInvalid" id="steam-group-error" role="alert" class="text-xs text-red-500 dark:text-red-400">
+                {{ steamGroupError }}
+              </span>
               <span v-if="!isAdmin" class="text-xs text-gray-500 dark:text-gray-400">
                 Steam 组 ID 已由服务端脱敏，访客无法查看原值。
               </span>
@@ -311,6 +319,7 @@
   import { api } from '../services/api';
   import { useAuthStore } from '../stores/auth';
   import {
+    normalizeSteamGroup,
     parseCustomConfigLines,
     parseCustomConfigText,
     serializeCustomConfigEntries,
@@ -361,6 +370,10 @@
     lobby_connect_only: false,
     steam_group: '',
   });
+
+  const steamGroupError = 'Steam 组 ID 格式无效，请输入数字 ID，多个 ID 用英文逗号分隔，留空可清除';
+  const normalizedSteamGroup = computed(() => normalizeSteamGroup(form.steam_group));
+  const steamGroupInvalid = computed(() => isAdmin.value && normalizedSteamGroup.value === null);
 
   const setCustomConfigDraft = (lines: string[]) => {
     const parsed = parseCustomConfigLines(lines);
@@ -482,6 +495,11 @@
   };
 
   const save = async () => {
+    const steamGroup = normalizedSteamGroup.value;
+    if (steamGroup === null) {
+      message.error(steamGroupError);
+      return;
+    }
     if (hasTrailingComments.value) {
       message.error(trailingCommentMessage.value);
       return;
@@ -490,6 +508,7 @@
       saving.value = true;
       await api.updateServerConfig({
         ...form,
+        steam_group: steamGroup,
         custom_config: serializeCustomConfigEntries(customEntries.value),
       });
       message.success('保存成功，请重启服务器或换图以应用更改');
