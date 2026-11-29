@@ -103,34 +103,57 @@
       </div>
 
       <div v-if="config?.enabled" class="bg-white dark:bg-gray-900 p-4 rounded-lg shadow-sm">
-        <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-4">
-          <h3 class="font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2">
-            <TeamOutlined /> 玩家列表
-          </h3>
-          <div class="flex flex-col sm:flex-row gap-2 lg:w-[520px]">
-            <a-input
-              v-model:value="keyword"
-              placeholder="搜索昵称或 SteamID"
-              allow-clear
-              @pressEnter="searchPlayers"
-            />
-            <a-button
-              type="primary"
-              @click="searchPlayers"
-              :loading="searchLoading"
-              class="!flex !items-center !justify-center"
-            >
-              <template #icon><SearchOutlined /></template>
-              搜索
-            </a-button>
+        <div class="mb-4">
+          <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+            <h3 class="font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2">
+              <TeamOutlined /> 玩家列表
+            </h3>
+            <form class="player-list-filters" @submit.prevent="applyPlayerFilters">
+              <a-input
+                v-model:value="keyword"
+                class="player-list-keyword"
+                placeholder="搜索昵称或 SteamID"
+                aria-label="搜索昵称或 SteamID"
+                allow-clear
+              />
+              <a-date-picker
+                v-model:value="startDate"
+                class="player-list-date"
+                placeholder="开始日期"
+                aria-label="开始日期"
+                v-bind="datePickerProps"
+              />
+              <a-date-picker
+                v-model:value="endDate"
+                class="player-list-date"
+                placeholder="结束日期"
+                aria-label="结束日期"
+                v-bind="datePickerProps"
+              />
+              <div class="flex items-center gap-2">
+                <a-button type="primary" html-type="submit" class="!flex !items-center !justify-center">
+                  <template #icon><SearchOutlined /></template>
+                  搜索
+                </a-button>
+                <a-button @click="clearPlayerFilters">清除筛选</a-button>
+              </div>
+            </form>
           </div>
+          <p v-if="config.list_min_date && config.list_max_date" class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+            按服务器日期筛选，可选 {{ config.list_min_date }} 至 {{ config.list_max_date }}，含首尾两天。
+          </p>
+          <p v-if="playerListError" role="alert" class="mt-2 text-sm text-red-600 dark:text-red-400">{{ playerListError }}</p>
         </div>
 
         <a-table
           size="middle"
           :columns="playerColumns"
           :data-source="players"
-          :pagination="{ pageSize: 10 }"
+          :pagination="{
+            current: playerPage, pageSize: playerPageSize, total: playerTotal, showSizeChanger: false,
+            size: 'small', showLessItems: true, onChange: loadPlayers,
+          }"
+          :locale="{ emptyText: '暂无符合条件的玩家' }"
           row-key="steam_id"
           :loading="searchLoading"
           :scroll="{ x: 840 }"
@@ -150,7 +173,7 @@
               </div>
             </template>
             <template v-else-if="column.key === 'last_seen'">
-              {{ formatTime(record.last_seen) }}
+              {{ record.last_seen_local || formatTime(record.last_seen) }}
             </template>
             <template v-else-if="column.key === 'estimated_minutes'">
               {{ formatMinutes(record.estimated_minutes || 0) }}
@@ -263,6 +286,9 @@
 <script setup lang="ts">
   import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
   import { message } from 'ant-design-vue';
+  import datePickerLocale from 'ant-design-vue/es/date-picker/locale/zh_CN';
+  import type { Dayjs } from 'dayjs';
+  import 'dayjs/locale/zh-cn';
   import {
     ArrowLeftOutlined,
     CheckCircleOutlined,
@@ -280,6 +306,8 @@
   import {
     api,
     type PlayerStatsAlias,
+    type PlayerStatsConfig,
+    type PlayerStatsListFilters,
     type PlayerStatsDay,
     type PlayerStatsHourlyItem,
     type PlayerStatsPlayer,
@@ -293,7 +321,7 @@
   const themeStore = useThemeStore();
   const isAdmin = computed(() => authStore.isAdmin);
 
-  const config = ref<any>(null);
+  const config = ref<PlayerStatsConfig | null>(null);
   const configLoading = ref(false);
   const loading = ref(false);
   const searchLoading = ref(false);
@@ -301,6 +329,15 @@
   const selectedTrendDay = ref<number | null>(null);
   const hourlyData = ref<PlayerStatsHourlyItem[]>([]);
   const keyword = ref('');
+  const startDate = ref<string | null>(null);
+  const endDate = ref<string | null>(null);
+  const appliedFilters = ref<PlayerStatsListFilters>({ keyword: '' });
+  const playerPageSize = 10;
+  const playerPage = ref(1);
+  const playerTotal = ref(0);
+  const playerListError = ref('');
+  let playerRequest = 0;
+  let disposed = false;
   const players = ref<PlayerStatsPlayer[]>([]);
   const selectedPlayer = ref<PlayerStatsPlayer | null>(null);
   const detailOpen = ref(false);
@@ -313,7 +350,7 @@
     { title: '排名', key: 'rank', width: 80 },
     { title: '玩家', key: 'player' },
     { title: '地区', key: 'location' },
-    { title: '最近出现', key: 'last_seen' },
+    { title: '最近出现（服务器时间）', key: 'last_seen' },
     { title: '估算在线', key: 'estimated_minutes' },
     { title: '', key: 'action', width: 72 },
   ];
@@ -468,17 +505,96 @@
     }
   };
 
-  const searchPlayers = async () => {
-    if (!config.value?.enabled) return;
+  const datePickerProps = computed(() => ({
+    locale: datePickerLocale,
+    format: 'YYYY-MM-DD',
+    valueFormat: 'YYYY-MM-DD',
+    inputReadOnly: true,
+    showToday: false,
+    defaultPickerValue: config.value?.list_max_date,
+    disabledDate: (day: Dayjs) => {
+      const key = day.format('YYYY-MM-DD');
+      return !config.value || key < config.value.list_min_date || key > config.value.list_max_date;
+    },
+  }));
+
+  const validCalendarDate = (value: string) => {
+    const date = new Date(`${value}T00:00:00Z`);
+    return value.length === 10 && Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+  };
+
+  const dateRangeError = (start?: string | null, end?: string | null) => {
+    if (!start && !end) return '';
+    if (!start || !end) return '请选择开始日期和结束日期。';
+    if (!validCalendarDate(start) || !validCalendarDate(end)) return '请选择有效的日历日期。';
+    if (start > end) return '开始日期不能晚于结束日期。';
+    const bounds = config.value;
+    if (!bounds?.list_min_date || !bounds.list_max_date) return '未能获取可选日期，请刷新后再试。';
+    if (start < bounds.list_min_date || end > bounds.list_max_date) {
+      return `请选择 ${bounds.list_min_date} 至 ${bounds.list_max_date} 之间的日期。`;
+    }
+    return '';
+  };
+
+  const loadPlayers = async (page = playerPage.value): Promise<void> => {
+    if (!config.value?.enabled || disposed) return;
+    const request = ++playerRequest;
+    const filters = appliedFilters.value;
+    const error = dateRangeError(filters.start_date, filters.end_date);
+    playerListError.value = error;
+    if (error) {
+      players.value = [];
+      playerTotal.value = 0;
+      playerPage.value = 1;
+      searchLoading.value = false;
+      return;
+    }
+    playerPage.value = page;
     searchLoading.value = true;
     try {
-      const { start } = getBaseRange();
-      players.value = await api.searchPlayerStatsPlayers(keyword.value, start);
-    } catch (e: any) {
-      message.error(`搜索玩家失败: ${e.message}`);
+      const { items, total } = await api.searchPlayerStatsPlayers({
+        ...filters, page, page_size: playerPageSize,
+      });
+      if (request !== playerRequest) return;
+      const lastPage = Math.max(1, Math.ceil(total / playerPageSize));
+      if (page > lastPage && total > 0) {
+        await loadPlayers(lastPage);
+        return;
+      }
+      players.value = items;
+      playerTotal.value = total;
+      if (!total) playerPage.value = 1;
+    } catch (e: unknown) {
+      if (request !== playerRequest) return;
+      players.value = [];
+      playerTotal.value = 0;
+      playerPage.value = 1;
+      playerListError.value = `搜索玩家失败：${e instanceof Error ? e.message : String(e)}`;
     } finally {
-      searchLoading.value = false;
+      if (request === playerRequest) searchLoading.value = false;
     }
+  };
+
+  const applyPlayerFilters = async () => {
+    const start = startDate.value;
+    const end = endDate.value;
+    const error = dateRangeError(start, end);
+    if (error) {
+      playerListError.value = error;
+      return;
+    }
+    appliedFilters.value = {
+      keyword: keyword.value.trim(),
+      ...(start && end ? { start_date: start, end_date: end } : {}),
+    };
+    await loadPlayers(1);
+  };
+
+  const clearPlayerFilters = async () => {
+    keyword.value = '';
+    startDate.value = null;
+    endDate.value = null;
+    await applyPlayerFilters();
   };
 
   const selectPlayer = async (player: PlayerStatsPlayer | Record<string, any>) => {
@@ -508,7 +624,7 @@
     await fetchConfig();
     if (config.value?.enabled) {
       await fetchHourly();
-      await searchPlayers();
+      await loadPlayers();
       if (detailOpen.value && selectedPlayer.value) {
         await fetchPlayerDetail(selectedPlayer.value);
       }
@@ -670,18 +786,39 @@
     initChart();
     if (config.value?.enabled) {
       await fetchHourly();
-      await searchPlayers();
+      await loadPlayers();
     }
     window.addEventListener('resize', handleResize);
   });
 
   onUnmounted(() => {
+    disposed = true;
+    ++playerRequest;
     window.removeEventListener('resize', handleResize);
     chart?.dispose();
   });
 </script>
 
 <style scoped>
+  .player-list-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    max-width: 100%;
+  }
+
+  .player-list-keyword { width: 180px; max-width: 100%; }
+  .player-list-date { width: 136px; flex: none; }
+
+  @media (max-width: 640px) {
+    .player-list-filters { width: 100%; }
+    .player-list-keyword { width: 100%; }
+    .player-list-date,
+    .player-list-filters :deep(.ant-btn),
+    .player-list-keyword { min-height: 36px; }
+  }
+
   :global(.player-stats-modal .ant-modal) {
     max-width: calc(100vw - 24px);
     padding-bottom: 24px;
