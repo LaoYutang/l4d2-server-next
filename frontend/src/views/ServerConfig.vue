@@ -64,7 +64,7 @@
               <span class="text-gray-700 dark:text-gray-300">Steam 组 ID (sv_steamgroup)</span>
               <a-input
                 v-model:value="form.steam_group"
-                placeholder="输入 Steam 组 ID，留空则删除该设置"
+                placeholder="多个 ID 用英文逗号分隔，留空则删除"
                 :disabled="!isAdmin"
               />
               <span v-if="!isAdmin" class="text-xs text-gray-500 dark:text-gray-400">

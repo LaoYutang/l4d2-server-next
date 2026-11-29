@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 )
 
@@ -86,6 +87,21 @@ func ExtractRedactedServerFixedConfig(content string) string {
 	}
 	fixedLines = trimTrailingBlankLines(fixedLines)
 	return strings.Join(fixedLines, "\n")
+}
+
+var serverSteamGroupDirective = regexp.MustCompile(`(?i)^sv_steamgroup[ \t]+(?:"((?:[^"\\]|\\.)*)"|([^" \t;]+))(?:[ \t;]|$)`)
+
+// ExtractServerSteamGroup returns the last assigned value without changing its format.
+func ExtractServerSteamGroup(content string) string {
+	var value string
+	for _, line := range splitServerConfigLines(content) {
+		command, _, _ := splitInlineServerConfigComment(line)
+		if match := serverSteamGroupDirective.FindStringSubmatch(strings.TrimSpace(command)); match != nil {
+			// The quoted and unquoted forms use separate capture groups.
+			value = match[1] + match[2]
+		}
+	}
+	return value
 }
 
 func IsManagedServerConfigLine(line string) bool {

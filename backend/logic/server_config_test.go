@@ -210,3 +210,26 @@ func TestApplyServerConfigToFileAcceptsLegacyAndCommentedBackups(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractServerSteamGroup(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  string
+		want string
+	}{
+		{name: "missing", cfg: "hostname test"},
+		{name: "single", cfg: `sv_steamgroup "12345"`, want: "12345"},
+		{name: "quoted list", cfg: `sv_steamgroup "00123, 67890"`, want: "00123, 67890"},
+		{name: "unquoted list with comment", cfg: " \tSV_STEAMGROUP\t12345,67890 // \"123\"\r\n", want: "12345,67890"},
+		{name: "unrelated or commented", cfg: "sv_steamgroup \"12345\"// \"12\"\nsv_steamgroup_exclusive \"1\"\n// sv_steamgroup \"99999\"", want: "12345"},
+		{name: "last assignment wins", cfg: "sv_steamgroup \"12345\"\nsv_steamgroup \"67890,12345\"", want: "67890,12345"},
+		{name: "explicit empty clears earlier value", cfg: "sv_steamgroup \"12345\"\nsv_steamgroup \"\"// \"12\""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := ExtractServerSteamGroup(test.cfg); got != test.want {
+				t.Fatalf("Steam group = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
