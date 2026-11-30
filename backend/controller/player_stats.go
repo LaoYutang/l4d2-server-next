@@ -21,6 +21,7 @@ import (
 const (
 	playerStatsIntervalMinutes = 10
 	playerStatsRetentionDays   = 30
+	playerStatsRetention       = playerStatsRetentionDays * 24 * time.Hour
 )
 
 var playerStatsCollectMutex sync.Mutex
@@ -199,7 +200,10 @@ func GetPlayerStatsConfig(c *gin.Context) {
 		}
 	}
 
+	now := time.Now()
 	c.JSON(http.StatusOK, gin.H{
+		"list_min_date":    now.Add(-playerStatsRetention).Format(time.DateOnly),
+		"list_max_date":    now.Format(time.DateOnly),
 		"enabled":          logic.IsPlayerStatsEnabled(),
 		"interval_minutes": playerStatsIntervalMinutes,
 		"retention_days":   playerStatsRetentionDays,
@@ -398,6 +402,67 @@ func localDayStart(timestamp int64) int64 {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location()).Unix()
 }
 
+type playerListItem struct {
+	SteamID          string `json:"steam_id"`
+	Name             string `json:"name"`
+	Location         string `json:"location"`
+	IP               string `json:"ip"`
+	LastSeen         int64  `json:"last_seen"`
+	LastSeenLocal    string `json:"last_seen_local,omitempty" gorm:"-"`
+	EstimatedMinutes int64  `json:"estimated_minutes"`
+	Rank             int64  `json:"rank"`
+}
+
+// date is a civil date parsed at UTC midnight. Check each local offset near
+// that date to find its first instant even if the clocks skip or repeat 00:00.
+func playerListDayStart(date time.Time) int64 {
+	period := date.Add(-24 * time.Hour).In(time.Local)
+	for {
+		_, offset := period.Zone()
+		midnight := date.Unix() - int64(offset)
+		_, next := period.ZoneBounds()
+		if next.IsZero() || midnight < next.Unix() {
+			return max(period.Unix(), midnight)
+		}
+		period = next
+	}
+}
+
+// Sample timestamps are stored as whole Unix seconds. endExclusive includes
+// the current second while excluding the day after the last selected date.
+func playerListRange(c *gin.Context, now time.Time) (start, endExclusive int64, err error) {
+	now = now.In(time.Local)
+	cutoff := now.Add(-playerStatsRetention)
+	start, endExclusive = cutoff.Unix(), now.Unix()+1
+	from, hasFrom := c.GetPostForm("start_date")
+	to, hasTo := c.GetPostForm("end_date")
+	if !hasFrom && !hasTo {
+		// Older clients send a Unix timestamp instead of calendar dates.
+		if previous, err := strconv.ParseInt(c.PostForm("start"), 10, 64); err == nil && previous > start {
+			start = previous
+		}
+		return start, endExclusive, nil
+	}
+	if !hasFrom || !hasTo || from == "" || to == "" {
+		return 0, 0, errors.New("请同时提供开始日期和结束日期")
+	}
+	first, err := time.Parse(time.DateOnly, from)
+	if err != nil {
+		return 0, 0, errors.New("开始日期格式无效，请使用 YYYY-MM-DD")
+	}
+	last, err := time.Parse(time.DateOnly, to)
+	if err != nil {
+		return 0, 0, errors.New("结束日期格式无效，请使用 YYYY-MM-DD")
+	}
+	if last.Before(first) {
+		return 0, 0, errors.New("开始日期不能晚于结束日期")
+	}
+	if from < cutoff.Format(time.DateOnly) || to > now.Format(time.DateOnly) {
+		return 0, 0, errors.New("日期超出玩家统计保留范围")
+	}
+	return max(start, playerListDayStart(first)), min(endExclusive, playerListDayStart(last.AddDate(0, 0, 1))), nil
+}
+
 func SearchPlayerStatsPlayers(c *gin.Context) {
 	if !requirePlayerStatsAdmin(c) {
 		return
@@ -406,99 +471,85 @@ func SearchPlayerStatsPlayers(c *gin.Context) {
 		FailWithError(c, http.StatusBadRequest, "玩家统计数据库未初始化")
 		return
 	}
+	start, end, err := playerListRange(c, time.Now())
+	if err != nil {
+		FailWithError(c, http.StatusBadRequest, "%v", err)
+		return
+	}
+
+	pageText, paginated := c.GetPostForm("page")
+	sizeText, hasSize := c.GetPostForm("page_size")
+	page, size := int64(1), int64(50) // Legacy array requests return up to 50 players.
+	if paginated {
+		page, err = strconv.ParseInt(pageText, 10, 64)
+		if err != nil || page < 1 {
+			FailWithError(c, http.StatusBadRequest, "页码必须是正整数")
+			return
+		}
+		size = 10
+	}
+	if hasSize {
+		size, err = strconv.ParseInt(sizeText, 10, 64)
+		if !paginated || err != nil || size < 1 || size > 50 {
+			FailWithError(c, http.StatusBadRequest, "请提供页码，每页数量应在 1 到 50 之间")
+			return
+		}
+	}
 
 	keyword := strings.TrimSpace(c.PostForm("keyword"))
-	start := time.Now().Add(-playerStatsRetentionDays * 24 * time.Hour).Unix()
-	if startStr := c.PostForm("start"); startStr != "" {
-		if parsed, err := strconv.ParseInt(startStr, 10, 64); err == nil && parsed > 0 {
-			start = parsed
+	like := "%" + keyword + "%"
+	items := make([]playerListItem, 0)
+	var total int64
+	err = db.PlayerStatsDB.Transaction(func(tx *gorm.DB) error {
+		if paginated {
+			players := tx.Model(&model.PlayerStatPlayer{}).Where("timestamp >= ? AND timestamp < ? AND steam_id <> ''", start, end)
+			if keyword != "" {
+				players = players.Where("(steam_id LIKE ? OR name LIKE ?)", like, like)
+			}
+			if err := players.Distinct("steam_id").Count(&total).Error; err != nil {
+				return err
+			}
+			// Check the page before multiplying so even very large page numbers
+			// return an empty page without overflowing the SQL offset.
+			if total == 0 || page-1 > (total-1)/size {
+				return nil
+			}
 		}
-	}
-
-	type Candidate struct {
-		SteamID  string `gorm:"column:steam_id"`
-		Samples  int64  `gorm:"column:samples"`
-		LastSeen int64  `gorm:"column:last_seen"`
-		Rank     int
-	}
-	var candidates []Candidate
-
-	matchedSteamIDSet := map[string]struct{}{}
-	if keyword != "" {
-		var matchedSteamIDs []string
-		like := "%" + keyword + "%"
-		if err := db.PlayerStatsDB.Model(&model.PlayerStatPlayer{}).
-			Distinct("steam_id").
-			Where("timestamp >= ? AND steam_id <> ''", start).
-			Where("steam_id LIKE ? OR name LIKE ?", like, like).
-			Limit(200).
-			Pluck("steam_id", &matchedSteamIDs).Error; err != nil {
-			FailWithError(c, http.StatusInternalServerError, "搜索玩家失败: %v", err)
-			return
-		}
-		if len(matchedSteamIDs) == 0 {
-			c.JSON(http.StatusOK, []gin.H{})
-			return
-		}
-		for _, steamID := range matchedSteamIDs {
-			matchedSteamIDSet[steamID] = struct{}{}
-		}
-	}
-
-	err := db.PlayerStatsDB.Model(&model.PlayerStatPlayer{}).
-		Select("steam_id, COUNT(*) AS samples, MAX(timestamp) AS last_seen").
-		Where("timestamp >= ? AND steam_id <> ''", start).
-		Group("steam_id").
-		Order("samples DESC").
-		Order("last_seen DESC").
-		Order("steam_id ASC").
-		Scan(&candidates).Error
+		return tx.Raw(`
+			WITH totals AS (
+				SELECT steam_id, COUNT(*) AS samples, MAX(timestamp) AS last_seen,
+				       MAX(CASE WHEN ? = '' OR steam_id LIKE ? OR name LIKE ? THEN 1 ELSE 0 END) AS matched
+				FROM player_stat_players
+				WHERE timestamp >= ? AND timestamp < ? AND steam_id <> ''
+				GROUP BY steam_id
+			), ranked AS (
+				SELECT *, ROW_NUMBER() OVER (ORDER BY samples DESC, last_seen DESC, steam_id ASC) AS rank
+				FROM totals
+			), page AS (
+				SELECT * FROM ranked WHERE matched = 1 ORDER BY rank LIMIT ? OFFSET ?
+			)
+			SELECT page.steam_id, latest.name, latest.location, latest.ip, page.last_seen,
+			       page.samples * ? AS estimated_minutes, page.rank
+			FROM page
+			JOIN player_stat_players AS latest ON latest.id = (
+				SELECT MAX(id) FROM player_stat_players
+				WHERE steam_id = page.steam_id AND timestamp = page.last_seen
+			)
+			ORDER BY page.rank
+		`, keyword, like, like, start, end, size, (page-1)*size, playerStatsIntervalMinutes).Scan(&items).Error
+	})
 	if err != nil {
 		FailWithError(c, http.StatusInternalServerError, "搜索玩家失败: %v", err)
 		return
 	}
-
-	type PlayerResult struct {
-		SteamID          string `json:"steam_id"`
-		Name             string `json:"name"`
-		Location         string `json:"location"`
-		IP               string `json:"ip"`
-		LastSeen         int64  `json:"last_seen"`
-		EstimatedMinutes int64  `json:"estimated_minutes"`
-		Rank             int    `json:"rank"`
+	if paginated {
+		for i := range items {
+			items[i].LastSeenLocal = time.Unix(items[i].LastSeen, 0).In(time.Local).Format(time.DateTime)
+		}
+		c.JSON(http.StatusOK, gin.H{"items": items, "total": total})
+		return
 	}
-	results := make([]PlayerResult, 0, len(candidates))
-	for i, candidate := range candidates {
-		candidate.Rank = i + 1
-		if keyword != "" {
-			if _, ok := matchedSteamIDSet[candidate.SteamID]; !ok {
-				continue
-			}
-		}
-
-		var latest model.PlayerStatPlayer
-		err := db.PlayerStatsDB.Where("steam_id = ? AND timestamp >= ?", candidate.SteamID, start).
-			Order("timestamp DESC").
-			Order("id DESC").
-			First(&latest).Error
-		if err != nil {
-			continue
-		}
-		results = append(results, PlayerResult{
-			SteamID:          candidate.SteamID,
-			Name:             latest.Name,
-			Location:         latest.Location,
-			IP:               latest.IP,
-			LastSeen:         candidate.LastSeen,
-			EstimatedMinutes: candidate.Samples * playerStatsIntervalMinutes,
-			Rank:             candidate.Rank,
-		})
-		if len(results) >= 50 {
-			break
-		}
-	}
-
-	c.JSON(http.StatusOK, results)
+	c.JSON(http.StatusOK, items)
 }
 
 func GetPlayerStatsPlayerDays(c *gin.Context) {

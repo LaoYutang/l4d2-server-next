@@ -502,6 +502,8 @@ export interface PlayerStatsSnapshot {
 
 export interface PlayerStatsConfig {
   enabled: boolean;
+  list_min_date: string;
+  list_max_date: string;
   interval_minutes: number;
   retention_days: number;
   last_snapshot?: PlayerStatsSnapshot | null;
@@ -612,6 +614,12 @@ export interface PlayerStatsHourlyItem {
   sample_count: number;
 }
 
+export interface PlayerStatsListFilters {
+  keyword: string;
+  start_date?: string;
+  end_date?: string;
+}
+
 export interface PlayerStatsPlayer {
   id?: number;
   snapshot_id?: number;
@@ -626,6 +634,7 @@ export interface PlayerStatsPlayer {
   duration?: string;
   link_rate?: number;
   last_seen?: number;
+  last_seen_local?: string;
   estimated_minutes?: number;
   rank?: number;
 }
@@ -2224,12 +2233,9 @@ class ApiService {
   }
 
   async searchPlayerStatsPlayers(
-    keyword: string,
-    start?: number
-  ): Promise<PlayerStatsPlayer[]> {
-    const data: Record<string, any> = { keyword };
-    if (start) data.start = start;
-    const response = await this.post('/player-stats/players/search', data);
+    query: PlayerStatsListFilters & { page: number; page_size: number }
+  ): Promise<{ items: PlayerStatsPlayer[]; total: number }> {
+    const response = await this.post('/player-stats/players/search', query);
     if (!response.ok) throw new Error(await response.text());
     return response.json();
   }
