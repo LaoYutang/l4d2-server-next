@@ -116,19 +116,15 @@
                 aria-label="搜索昵称或 SteamID"
                 allow-clear
               />
-              <a-date-picker
-                v-model:value="startDate"
-                class="player-list-date"
-                placeholder="开始日期"
-                aria-label="开始日期"
+              <a-range-picker
+                :value="draftRange"
+                class="player-list-date-range"
+                popup-class-name="player-list-range-popup"
+                role="group"
+                aria-label="玩家列表日期范围"
+                :placeholder="['开始日期', '结束日期']"
                 v-bind="datePickerProps"
-              />
-              <a-date-picker
-                v-model:value="endDate"
-                class="player-list-date"
-                placeholder="结束日期"
-                aria-label="结束日期"
-                v-bind="datePickerProps"
+                @calendarChange="onRangeCalendarChange"
               />
               <div class="flex items-center gap-2">
                 <a-button type="primary" html-type="submit" class="!flex !items-center !justify-center">
@@ -329,8 +325,8 @@
   const selectedTrendDay = ref<number | null>(null);
   const hourlyData = ref<PlayerStatsHourlyItem[]>([]);
   const keyword = ref('');
-  const startDate = ref<string | null>(null);
-  const endDate = ref<string | null>(null);
+  type PlayerDateRange = [string, string];
+  const draftRange = ref<PlayerDateRange>(['', '']);
   const appliedFilters = ref<PlayerStatsListFilters>({ keyword: '' });
   const playerPageSize = 10;
   const playerPage = ref(1);
@@ -511,12 +507,21 @@
     valueFormat: 'YYYY-MM-DD',
     inputReadOnly: true,
     showToday: false,
-    defaultPickerValue: config.value?.list_max_date,
+    defaultPickerValue: [config.value?.list_min_date || '', ''] as PlayerDateRange,
     disabledDate: (day: Dayjs) => {
+      if (!day || !config.value) return true;
       const key = day.format('YYYY-MM-DD');
-      return !config.value || key < config.value.list_min_date || key > config.value.list_max_date;
+      return key < config.value.list_min_date || key > config.value.list_max_date;
     },
   }));
+
+  const onRangeCalendarChange = (
+    _values: unknown, [start, end]: [string, string], info: { range: 'start' | 'end' }
+  ) => {
+    // Picking a new start can emit the previous end. Wait for an explicit end selection.
+    const restarting = info.range === 'start' && !!draftRange.value[0];
+    draftRange.value = [start, restarting ? '' : end];
+  };
 
   const validCalendarDate = (value: string) => {
     const date = new Date(`${value}T00:00:00Z`);
@@ -576,8 +581,7 @@
   };
 
   const applyPlayerFilters = async () => {
-    const start = startDate.value;
-    const end = endDate.value;
+    const [start, end] = draftRange.value;
     const error = dateRangeError(start, end);
     if (error) {
       playerListError.value = error;
@@ -592,8 +596,7 @@
 
   const clearPlayerFilters = async () => {
     keyword.value = '';
-    startDate.value = null;
-    endDate.value = null;
+    draftRange.value = ['', ''];
     await applyPlayerFilters();
   };
 
@@ -809,14 +812,24 @@
   }
 
   .player-list-keyword { width: 180px; max-width: 100%; }
-  .player-list-date { width: 136px; flex: none; }
+  .player-list-date-range { width: 248px; max-width: 100%; }
 
   @media (max-width: 640px) {
     .player-list-filters { width: 100%; }
     .player-list-keyword { width: 100%; }
-    .player-list-date,
+    .player-list-date-range,
     .player-list-filters :deep(.ant-btn),
     .player-list-keyword { min-height: 36px; }
+
+    :global(.player-list-range-popup .ant-picker-panel + .ant-picker-panel) {
+      display: none;
+    }
+
+    /* Ant normally puts forward navigation on the second month. */
+    :global(.player-list-range-popup .ant-picker-header-next-btn),
+    :global(.player-list-range-popup .ant-picker-header-super-next-btn) {
+      visibility: visible !important;
+    }
   }
 
   :global(.player-stats-modal .ant-modal) {
