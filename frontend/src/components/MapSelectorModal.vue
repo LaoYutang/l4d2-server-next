@@ -1,6 +1,7 @@
 <script setup lang="ts">
   import { ref, computed, watch, h } from 'vue';
   import { api } from '../services/api';
+  import { officialSurvivalMapCodes } from '../data/officialSurvivalMaps';
   import { buildMapCatalog, type MapCatalogCampaign } from '../utils/mapCatalog';
   import { message, Modal } from 'ant-design-vue';
   import { ExclamationCircleOutlined, ReloadOutlined } from '@ant-design/icons-vue';
@@ -34,8 +35,19 @@
     }
   };
 
-  const mergeMapData = (serverMaps: any) => {
-    allMaps.value = buildMapCatalog(serverMaps);
+  const mergeMapData = (serverMaps: unknown) => {
+    allMaps.value = buildMapCatalog(serverMaps).map((campaign) => {
+      if (campaign.IsCustom) return campaign;
+
+      return {
+        ...campaign,
+        Chapters: campaign.Chapters.map((chapter) => {
+          const modes = chapter.Modes.filter((mode) => mode !== 'realism' && mode !== 'survival');
+          if (officialSurvivalMapCodes.has(chapter.Code)) modes.push('survival');
+          return { ...chapter, Modes: modes };
+        }),
+      };
+    });
   };
 
   const filteredMaps = computed(() => {
