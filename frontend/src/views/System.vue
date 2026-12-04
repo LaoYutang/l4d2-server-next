@@ -13,7 +13,7 @@
     CloudUploadOutlined,
     ReloadOutlined,
   } from '@ant-design/icons-vue';
-  import { api } from '../services/api';
+  import { api, type PanelRelease } from '../services/api';
   import { useAuthStore } from '../stores/auth';
   import { useMonitorStore } from '../stores/monitor';
   import MapHotReloadSetting from '../components/settings/MapHotReloadSetting.vue';
@@ -33,6 +33,10 @@
   const aboutSection = ref<HTMLElement | null>(null);
 
   const version = ref('');
+  const versionUpdate = ref<PanelRelease | null>(null);
+  const versionLine = ref<HTMLElement | null>(null);
+  const versionLineVisible = ref(false);
+  let versionObserver: IntersectionObserver | null = null;
   const enablePlayerStats = ref(false);
   const settingPlayerStats = ref(false);
   const enableMonitorHistory = ref(false);
@@ -274,6 +278,21 @@
     updateActiveSection();
   };
 
+  watch(versionLineVisible, async (visible, _, onCleanup) => {
+    if (!visible) return;
+
+    versionUpdate.value = null;
+    const controller = new AbortController();
+    onCleanup(() => controller.abort());
+
+    try {
+      const { update } = await api.getPanelVersionUpdate(controller.signal);
+      if (!controller.signal.aborted) versionUpdate.value = update;
+    } catch (error) {
+      if (!controller.signal.aborted) console.error('Failed to check for a newer version:', error);
+    }
+  });
+
   watch(isAdmin, async (admin) => {
     if (!admin) {
       activeSection.value = 'about';
@@ -288,9 +307,16 @@
   onMounted(() => {
     void loadSettings();
     void nextTick(setupSectionTracking);
+    if (versionLine.value) {
+      versionObserver = new IntersectionObserver(([entry]) => {
+        versionLineVisible.value = entry?.isIntersecting ?? false;
+      });
+      versionObserver.observe(versionLine.value);
+    }
   });
 
   onUnmounted(() => {
+    versionObserver?.disconnect();
     teardownSectionTracking();
   });
 </script>
@@ -453,7 +479,17 @@
                 <h3 class="setting-title mb-3"><InfoCircleOutlined /> 项目信息</h3>
                 <p class="break-words text-sm leading-7 text-gray-600 dark:text-gray-300">
                   L4D2 服务器管理工具<br />
-                  版本：{{ version || '加载中...' }}<br />
+                  <span ref="versionLine">版本：{{ version || '加载中...' }}</span>
+                  <span v-if="versionUpdate" class="ml-2 inline-block">
+                    新版：
+                    <a
+                      :href="versionUpdate.url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="text-blue-500 hover:underline dark:text-blue-400"
+                    >{{ versionUpdate.version }}</a>
+                  </span>
+                  <br />
                   作者：LaoYutang<br />
                   GitHub：
                   <a

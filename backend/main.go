@@ -161,6 +161,7 @@ func main() {
 	router.POST("/rename", middlewares.Auth(), controller.RenameMap)
 	router.POST("/getUserPlaytime", middlewares.Auth(), controller.GetUserPlaytime)
 	router.POST("/getVersion", controller.GetVersion) // Public
+	router.POST("/version/update", middlewares.Auth(), controller.GetPanelVersionUpdate)
 
 	// RCON Group
 	rcon := router.Group("/rcon", middlewares.Auth())
