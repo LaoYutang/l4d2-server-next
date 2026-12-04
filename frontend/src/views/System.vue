@@ -481,13 +481,13 @@
                   L4D2 服务器管理工具<br />
                   <span ref="versionLine">版本：{{ version || '加载中...' }}</span>
                   <span v-if="versionUpdate" class="ml-2 inline-block">
-                    新版：
+                    检测到新版本
                     <a
                       :href="versionUpdate.url"
                       target="_blank"
                       rel="noopener noreferrer"
                       class="text-blue-500 hover:underline dark:text-blue-400"
-                    >{{ versionUpdate.version }}</a>
+                    >v{{ versionUpdate.version.replace(/^v/, '') }}</a>
                   </span>
                   <br />
                   作者：LaoYutang<br />
