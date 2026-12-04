@@ -662,6 +662,11 @@ export interface PlayerStatsPlayerDays {
   aliases: PlayerStatsAlias[];
 }
 
+export interface PanelRelease {
+  version: string;
+  url: string;
+}
+
 class ApiService {
   private getCredential() {
     const authStore = useAuthStore();
@@ -755,12 +760,13 @@ class ApiService {
     return null;
   }
 
-  async post(url: string, data?: Record<string, any>) {
+  async post(url: string, data?: Record<string, any>, signal?: AbortSignal) {
     const fd = this.createFormData(data);
     const response = await fetch(url, {
       method: 'POST',
       headers: this.createAuthHeaders(),
       body: fd,
+      signal,
     });
 
     this.handleResponseError(response.status);
@@ -1981,6 +1987,12 @@ class ApiService {
   async getVersion() {
     const response = await this.post('/getVersion');
     if (!response.ok) throw new Error(await response.text());
+    return response.json();
+  }
+
+  async getPanelVersionUpdate(signal: AbortSignal): Promise<{ update: PanelRelease | null }> {
+    const response = await this.post('/version/update', undefined, signal);
+    if (!response.ok) throw new Error(await this.readErrorMessage(response));
     return response.json();
   }
 
