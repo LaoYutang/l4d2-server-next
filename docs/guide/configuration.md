@@ -13,9 +13,19 @@
 | `L4D2_RCON_PASSWORD` | RCON 密码，需要和 `server.cfg` 一致。 | 空 |
 | `L4D2_RESTART_BY_RCON` | 重启服务器时是否优先使用 RCON。推荐设为 `true`。 | `false` |
 | `L4D2_RESTART_CMD` | 不使用 RCON 重启时执行的自定义命令。 | 空 |
-| `L4D2_CONTAINER_NAME` | 未配置重启命令时用于重启的 Docker 容器名。 | `l4d2` |
+| `L4D2_START_CMD` | 管理器执行的自定义启动命令，与停止命令成对配置。 | 空 |
+| `L4D2_STOP_CMD` | 管理器执行的自定义停止命令，与启动命令成对配置。 | 空 |
+| `L4D2_CONTAINER_NAME` | Docker 默认启动、停止和重启操作使用的游戏服容器名。 | `l4d2` |
 | `L4D2_PLUGIN_STORE_PATH` | 插件库数据目录。 | `./plugins` |
 | `STEAM_API_KEY` | 首页玩家列表中查询 Steam 账号的 L4D2 游戏时长。 | 空 |
+
+### 游戏服启停
+
+启动和停止命令都配置时，面板使用这组命令，管理器所在主机可以使用自己的服务管理器。只配置一条时，面板隐藏启停入口。两条均为空时，面板检查管理器能否通过 Docker 访问指定的容器，已停止的容器也可通过检查。重启仍优先遵循 `L4D2_RESTART_BY_RCON` 和 `L4D2_RESTART_CMD` 的配置。
+
+启停命令成功返回时，面板提示指令已发送。通过首页的“刷新”查询游戏服当前状态。
+
+安装脚本创建的 Docker 游戏服使用 `unless-stopped`。面板手动停止后，Docker 的这项策略会保留停服状态，即使 Docker 守护进程重启也是如此。显式执行 `docker compose up -d` 可以重新启动该服务。自部署环境能否保持停服，由所配置的服务管理器和自动拉起策略决定。参见 [Docker 重启策略](https://docs.docker.com/engine/containers/start-containers-automatically/)和 [Docker Compose up](https://docs.docker.com/reference/cli/docker/compose/up/)。
 
 ## 游戏服镜像变量
 

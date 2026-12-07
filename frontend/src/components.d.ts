@@ -86,6 +86,7 @@ declare module 'vue' {
     PluginDetailModal: typeof import('./components/PluginDetailModal.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
+    ServerPowerCard: typeof import('./components/ServerPowerCard.vue')['default']
     SteamCDNSetting: typeof import('./components/settings/SteamCDNSetting.vue')['default']
     TextFileEditorModal: typeof import('./components/TextFileEditorModal.vue')['default']
   }

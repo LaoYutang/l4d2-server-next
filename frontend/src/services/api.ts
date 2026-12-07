@@ -760,12 +760,11 @@ class ApiService {
     return null;
   }
 
-  async post(url: string, data?: Record<string, any>, signal?: AbortSignal) {
-    const fd = this.createFormData(data);
+  async post(url: string, data?: Record<string, any> | null, signal?: AbortSignal) {
     const response = await fetch(url, {
       method: 'POST',
       headers: this.createAuthHeaders(),
-      body: fd,
+      body: data === null ? undefined : this.createFormData(data),
       signal,
     });
 
@@ -843,9 +842,8 @@ class ApiService {
     return response.json();
   }
 
-  async getStatus() {
-    // Authenticated request
-    const response = await this.post('/rcon/getstatus');
+  async getStatus(signal?: AbortSignal) {
+    const response = await this.post('/rcon/getstatus', undefined, signal);
     if (!response.ok) throw new Error(await response.text());
     return response.json();
   }
@@ -869,6 +867,28 @@ class ApiService {
       console.warn('Map name fetch failed', e);
     }
     return mapCode;
+  }
+
+  async getServerPowerCapabilities(): Promise<{ supported: boolean }> {
+    const response = await this.get('/server/power/capabilities');
+    if (!response.ok) throw new Error(await this.readErrorMessage(response));
+    return response.json();
+  }
+
+  async changeServerPower(action: 'start' | 'stop') {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 55_000);
+    try {
+      const url = action === 'start' ? '/server/start' : '/server/stop';
+      const response = await this.post(url, null, controller.signal);
+      if (!response.ok) throw new Error(await this.readErrorMessage(response));
+      return response.text();
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error('请求等待超时，请核实服务器状态');
+      throw error;
+    } finally {
+      window.clearTimeout(timeout);
+    }
   }
 
   async restartServer() {

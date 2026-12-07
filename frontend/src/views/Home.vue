@@ -24,6 +24,7 @@
   import MapSelectorModal from '../components/MapSelectorModal.vue';
   import DifficultyModal from '../components/DifficultyModal.vue';
   import GameModeModal from '../components/GameModeModal.vue';
+  import ServerPowerCard from '../components/ServerPowerCard.vue';
 
   // Custom Kick Icon (Kicking Person)
   const KickIcon = {
@@ -51,7 +52,24 @@
   const status = ref<ParsedServerStatus | null>(null);
   const loading = ref(false);
   const autoRefresh = ref(false);
+  const statusUnavailable = ref(false);
   let refreshInterval: number | null = null;
+  let statusRequest: { controller: AbortController; promise: Promise<void> } | null = null;
+
+  type PowerAction = 'start' | 'stop' | 'restart';
+  const powerLabels = { start: '启动', stop: '停止', restart: '重启' };
+  const powerSupported = ref(false);
+  const showServerPower = computed(() => isAdmin.value && powerSupported.value);
+  const runningPowerAction = ref<PowerAction | null>(null);
+  const powerConfirmOpen = ref(false);
+  const powerConfirmAction = ref<'restart' | 'stop'>('restart');
+  const powerBusy = computed(() => runningPowerAction.value !== null || powerConfirmOpen.value);
+  let disposed = false;
+
+  const statusNotice = computed(() => {
+    if (statusUnavailable.value) return status.value ? '状态数据已过期' : '服务器状态未知';
+    return '';
+  });
 
   const showMapModal = ref(false);
   const showDifficultyModal = ref(false);
@@ -60,40 +78,64 @@
   const tempMaxPlayers = ref<number>();
   const savingMaxPlayers = ref(false);
 
-  const loadStatus = async () => {
+  const isCurrentStatusRequest = (controller: AbortController) => statusRequest?.controller === controller;
+
+  const loadStatus = (): Promise<void> => {
+    if (statusRequest) return statusRequest.promise;
+
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 8000);
     loading.value = true;
-    try {
-      const rawStatus = await api.getStatus();
-      status.value = parseStatus(rawStatus);
+    const promise = (async () => {
+      try {
+        const parsed = parseStatus(await api.getStatus(controller.signal));
+        if (!isCurrentStatusRequest(controller)) return;
+        if (!parsed.Hostname && !parsed.Map && !parsed.Players) {
+          throw new Error('服务器未返回可识别的状态');
+        }
 
-      // 更新页面标题
-      if (status.value?.Hostname?.value) {
-        document.title = status.value.Hostname.value;
-      }
+        status.value = parsed;
+        statusUnavailable.value = false;
+        const snapshot = status.value;
+        if (snapshot.Hostname?.value) document.title = snapshot.Hostname.value;
 
-      // 如果有地图信息，尝试获取地图真实名称
-      if (status.value?.Map?.value) {
-        const mapCode = status.value.Map.value;
-        api.fetchMapName(mapCode).then((mapName) => {
-          if (status.value?.Map && status.value.Map.value === mapCode) {
-            status.value.Map.value = mapName;
-          }
-        });
+        if (snapshot.Map?.value) {
+          void api.fetchMapName(snapshot.Map.value).then((mapName) => {
+            if (!disposed && status.value === snapshot && snapshot.Map) {
+              snapshot.Map.value = mapName;
+            }
+          });
+        }
+      } catch (error) {
+        if (!isCurrentStatusRequest(controller)) return;
+        statusUnavailable.value = true;
+        const detail = error instanceof Error ? error.message : '获取状态失败';
+        message.error(controller.signal.aborted ? '获取状态超时' : detail);
+        if (autoRefresh.value) toggleAutoRefresh();
+      } finally {
+        window.clearTimeout(timeout);
+        if (isCurrentStatusRequest(controller)) {
+          statusRequest = null;
+          loading.value = false;
+        }
       }
-    } catch (e: any) {
-      message.error(e.message || '获取状态失败');
-      if (autoRefresh.value) {
-        toggleAutoRefresh();
-      }
-    } finally {
-      loading.value = false;
-    }
+    })();
+
+    statusRequest = { controller, promise };
+    return promise;
+  };
+
+  const cancelStatusRequest = () => {
+    const request = statusRequest;
+    statusRequest = null;
+    request?.controller.abort();
+    loading.value = false;
   };
 
   const toggleAutoRefresh = () => {
     autoRefresh.value = !autoRefresh.value;
     if (autoRefresh.value) {
-      refreshInterval = setInterval(loadStatus, 5000);
+      refreshInterval = window.setInterval(loadStatus, 5000);
       message.success('已开启自动刷新');
     } else if (refreshInterval) {
       clearInterval(refreshInterval);
@@ -102,23 +144,41 @@
     }
   };
 
-  const restartServer = async () => {
-    Modal.confirm({
-      title: '确定要重启服务器吗？',
-      icon: () => h(ExclamationCircleOutlined),
-      content: '所有玩家将断开连接。',
-      onOk: async () => {
-        try {
-          if (autoRefresh.value) {
-            toggleAutoRefresh();
-          }
-          await api.restartServer();
-          message.success('服务器重启指令已发送，请稍后手动刷新查看状态');
-        } catch (e: any) {
-          message.error('重启失败: ' + e.message);
-        }
-      },
-    });
+  const runPowerAction = async (action: PowerAction) => {
+    if (powerBusy.value || (action !== 'restart' && !showServerPower.value)) return;
+
+    runningPowerAction.value = action;
+    try {
+      if (action === 'restart') {
+        if (autoRefresh.value) toggleAutoRefresh();
+        await api.restartServer();
+        if (disposed) return;
+
+        cancelStatusRequest();
+        statusUnavailable.value = true;
+        message.success('服务器重启指令已发送，请稍后手动刷新查看状态');
+      } else {
+        const result = await api.changeServerPower(action);
+        if (!disposed) message.success(result);
+      }
+    } catch (error) {
+      if (disposed) return;
+      const detail = error instanceof Error ? error.message : '未知错误';
+      message.error(`${powerLabels[action]}失败：${detail}`);
+    } finally {
+      runningPowerAction.value = null;
+    }
+  };
+
+  const confirmPower = (action: 'restart' | 'stop') => {
+    if (powerBusy.value || (action === 'stop' && !showServerPower.value)) return;
+    powerConfirmAction.value = action;
+    powerConfirmOpen.value = true;
+  };
+
+  const runConfirmedPowerAction = () => {
+    powerConfirmOpen.value = false;
+    void runPowerAction(powerConfirmAction.value);
   };
 
   const kickUser = async (userName: string, userId: string | number) => {
@@ -235,11 +295,18 @@
   };
 
   onMounted(() => {
-    loadStatus();
+    void loadStatus();
+    if (isAdmin.value) {
+      void api.getServerPowerCapabilities()
+        .then(({ supported }) => { if (!disposed) powerSupported.value = supported; })
+        .catch((error) => console.error('Failed to check server power capabilities:', error));
+    }
   });
 
   onUnmounted(() => {
-    if (refreshInterval) clearInterval(refreshInterval);
+    disposed = true;
+    if (refreshInterval !== null) window.clearInterval(refreshInterval);
+    cancelStatusRequest();
   });
 </script>
 
@@ -260,10 +327,18 @@
         <p class="text-gray-500 dark:text-gray-400 mt-2 text-base ml-1">
           实时监控与管理您的 L4D2 服务器状态
         </p>
+        <div aria-live="polite" class="mt-2 ml-1 text-sm">
+          <span
+            v-if="statusNotice"
+            class="inline-flex rounded-md bg-amber-50 px-2 py-1 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+          >
+            {{ statusNotice }}
+          </span>
+        </div>
       </div>
       <div class="flex gap-4">
         <a-button
-          @click="loadStatus"
+          @click="loadStatus()"
           :loading="loading"
           size="large"
           class="!rounded-lg !flex !items-center !justify-center"
@@ -375,7 +450,7 @@
         /></span>
         在线玩家列表
         <span class="text-sm font-normal text-gray-500 dark:text-gray-400 ml-2">
-          ({{ status?.Players?.value || '0/0' }})
+          ({{ status?.Players?.value || '未知' }})
         </span>
         <a-tooltip title="设置临时最大人数">
           <a-button
@@ -605,7 +680,9 @@
         class="text-center py-12 bg-gray-50 dark:bg-gray-800 rounded-xl border border-dashed border-gray-200 dark:border-gray-700"
       >
         <UserOutlined class="text-4xl text-gray-300 dark:text-gray-600 mb-3" />
-        <p class="text-gray-500 dark:text-gray-400">暂无在线玩家</p>
+        <p class="text-gray-500 dark:text-gray-400">
+          {{ statusUnavailable ? '暂无法确认在线玩家' : '暂无在线玩家' }}
+        </p>
       </div>
     </div>
 
@@ -619,26 +696,14 @@
         操作区
       </h3>
       <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <a-card
-          hoverable
-          class="shadow-sm rounded-xl border-none cursor-pointer group bg-gradient-to-br from-red-50 to-white dark:from-red-900/20 dark:to-gray-800 hover:from-red-100 dark:hover:from-red-900/30 transition-all duration-300"
-          @click="restartServer"
-          :bodyStyle="{ padding: '12px' }"
-        >
-          <div class="flex flex-col items-center justify-center gap-2 text-center">
-            <div
-              class="w-10 h-10 flex items-center justify-center bg-white dark:bg-gray-700 rounded-full shadow-sm text-red-500 group-hover:scale-110 transition-transform duration-300"
-            >
-              <ReloadOutlined class="text-lg" />
-            </div>
-            <div>
-              <div class="font-bold text-gray-800 dark:text-gray-100 text-sm">重启服务器</div>
-              <div class="text-[10px] text-gray-500 dark:text-gray-400 mt-0.5">
-                断开所有连接并重启
-              </div>
-            </div>
-          </div>
-        </a-card>
+        <ServerPowerCard
+          :show-power="showServerPower"
+          :busy="powerBusy"
+          :running="runningPowerAction"
+          @restart="confirmPower('restart')"
+          @start="runPowerAction('start')"
+          @stop="confirmPower('stop')"
+        />
 
         <a-card
           hoverable
@@ -708,7 +773,18 @@
     <!-- Modals -->
     <MapSelectorModal v-model:open="showMapModal" />
     <DifficultyModal v-model:open="showDifficultyModal" />
-    <GameModeModal v-model:open="showGameModeModal" @success="loadStatus" />
+    <GameModeModal v-model:open="showGameModeModal" @success="loadStatus()" />
+
+    <a-modal
+      v-model:open="powerConfirmOpen"
+      :title="`确定要${powerLabels[powerConfirmAction]}服务器吗？`"
+      :ok-text="`确认${powerLabels[powerConfirmAction]}`"
+      :ok-button-props="{ danger: powerConfirmAction === 'stop' }"
+      cancel-text="取消"
+      @ok="runConfirmedPowerAction"
+    >
+      <p>所有玩家将断开连接。</p>
+    </a-modal>
 
     <a-modal
       v-model:open="showMaxPlayersModal"
