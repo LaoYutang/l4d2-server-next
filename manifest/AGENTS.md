@@ -94,7 +94,6 @@ manifest/
 | `L4D2_RESTART_BY_RCON` | 优先通过 RCON 退出以触发自动重启 |
 | `L4D2_RESTART_CMD` / `L4D2_CONTAINER_NAME` | 非 RCON 重启后备路径 |
 | `L4D2_PLUGIN_STORE_PATH` | 插件商店资源路径 |
-| `STEAM_API_KEY` | 玩家游戏时长查询，可选 |
 
 ### Game server
 

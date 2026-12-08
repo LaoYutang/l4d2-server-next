@@ -21,9 +21,6 @@ set L4D2_RCON_PASSWORD=my_rcon_password
 :: Set Restart by RCON (Server must support auto-restart)
 set L4D2_RESTART_BY_RCON=true
 
-:: Set Steam API Key (Optional, used for tracking playtime)
-set STEAM_API_KEY=
-
 :: ================= Check Area =================
 
 if not exist "l4d2-manager.exe" (

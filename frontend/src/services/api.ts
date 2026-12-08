@@ -1,5 +1,20 @@
 import { useAuthStore, type AuthRole } from '../stores/auth';
 
+export interface SteamPlayerLookup {
+  status: 'ok' | 'game_stats_unavailable' | 'profile_private' | 'player_not_found'
+    | 'upstream_rate_limited' | 'upstream_failure' | 'service_unavailable';
+  player?: {
+    steamid64: string;
+    nickname?: string;
+    avatar_url?: string;
+  };
+  game?: {
+    playtime_seconds?: number;
+    overview?: Record<string, number>;
+    weapons?: Record<string, Record<string, number>>;
+  };
+}
+
 export type TempAccessType = 'temporary' | 'map_upload_only';
 
 export type AuthCodeStatus = 'active' | 'expired' | 'revoked';
@@ -1852,10 +1867,26 @@ class ApiService {
     return response.text();
   }
 
-  async getUserPlaytime(steamid: string) {
-    const response = await this.post('/getUserPlaytime', { steamid });
-    if (!response.ok) throw new Error(await response.text());
-    return response.json();
+  async getSteamPlayer(steamId64: string, signal: AbortSignal): Promise<SteamPlayerLookup> {
+    const url = new URL('/v1/steam/player', 'https://l4d2-workshop-api.laoyutang.cn');
+    url.searchParams.set('steamid64', steamId64);
+
+    // Steam profiles are public. Keep the panel session out of this request.
+    const response = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer', signal });
+    const data: SteamPlayerLookup | null = await response.json().catch(() => null);
+    const player = data?.player?.steamid64 === steamId64 ? data.player : undefined;
+
+    if (response.ok && player && (data?.status === 'ok' || data?.status === 'game_stats_unavailable')) {
+      return data;
+    }
+    if (response.status === 403 && data?.status === 'profile_private') return { status: 'profile_private' };
+    if (response.status === 404 && data?.status === 'player_not_found') return { status: 'player_not_found' };
+    if (response.status === 429) return { status: 'upstream_rate_limited' };
+    if (response.status === 503) return { status: 'service_unavailable' };
+    if (response.status === 502 && data?.status === 'upstream_failure') {
+      return { status: 'upstream_failure', player };
+    }
+    throw new Error('Steam 玩家资料查询失败');
   }
 
   async getDownloadTasks(): Promise<DownloadTask[]> {

@@ -3,6 +3,7 @@
   import { api } from '../services/api';
   import { useAuthStore } from '../stores/auth';
   import { parseStatus, type ParsedServerStatus } from '../utils/statusParser';
+  import { toSteamId64 } from '../utils/steamId';
   import {
     ReloadOutlined,
     SyncOutlined,
@@ -25,6 +26,7 @@
   import DifficultyModal from '../components/DifficultyModal.vue';
   import GameModeModal from '../components/GameModeModal.vue';
   import ServerPowerCard from '../components/ServerPowerCard.vue';
+  import SteamPlayerModal from '../components/SteamPlayerModal.vue';
 
   // Custom Kick Icon (Kicking Person)
   const KickIcon = {
@@ -75,6 +77,7 @@
   const showDifficultyModal = ref(false);
   const showGameModeModal = ref(false);
   const showMaxPlayersModal = ref(false);
+  const selectedSteamPlayer = ref<{ name: string; steamId64: string } | null>(null);
   const tempMaxPlayers = ref<number>();
   const savingMaxPlayers = ref(false);
 
@@ -236,23 +239,9 @@
     });
   };
 
-  const getUserPlaytime = async (userName: string, steamId: string) => {
-    if (!steamId) {
-      message.warning('无法获取该玩家的 SteamID');
-      return;
-    }
-    try {
-      const data = await api.getUserPlaytime(steamId);
-      const totalHours = data.total_playtime ? Math.round(data.total_playtime * 10) / 10 : 0;
-      const realHours = data.real_playtime ? Math.round(data.real_playtime * 10) / 10 : 0;
-
-      const totalTimeText = totalHours > 0 ? `${totalHours} 小时` : '未公开';
-      const realTimeText = realHours > 0 ? `${realHours} 小时` : '未公开';
-
-      message.info(`${userName} 的游戏时长: 总时长 ${totalTimeText} / 实战时长 ${realTimeText}`);
-    } catch (e: any) {
-      message.error('获取时长失败: ' + (e.message || '未知错误'));
-    }
+  const openSteamPlayer = (name: string, steamId: string) => {
+    const steamId64 = toSteamId64(steamId);
+    if (steamId64) selectedSteamPlayer.value = { name, steamId64 };
   };
 
   const copyToClipboard = async (text: string) => {
@@ -508,8 +497,9 @@
                 shape="circle"
                 size="small"
                 class="!flex !items-center !justify-center"
-                :disabled="!user.steamid"
-                @click="getUserPlaytime(user.name, user.steamid)"
+                aria-label="查看 Steam 玩家资料"
+                :disabled="!toSteamId64(user.steamid)"
+                @click="openSteamPlayer(user.name, user.steamid)"
               >
                 <ClockCircleOutlined />
               </a-button>
@@ -629,14 +619,15 @@
               </a-tooltip>
             </div>
             <div>
-              <a-tooltip title="获取游戏时长">
+              <a-tooltip title="查看 Steam 玩家资料">
                 <a-button
                   type="primary"
                   ghost
                   shape="circle"
                   class="!flex !items-center !justify-center"
-                  :disabled="!user.steamid"
-                  @click="getUserPlaytime(user.name, user.steamid)"
+                  aria-label="查看 Steam 玩家资料"
+                  :disabled="!toSteamId64(user.steamid)"
+                  @click="openSteamPlayer(user.name, user.steamid)"
                 >
                   <ClockCircleOutlined />
                 </a-button>
@@ -774,6 +765,7 @@
     <MapSelectorModal v-model:open="showMapModal" />
     <DifficultyModal v-model:open="showDifficultyModal" />
     <GameModeModal v-model:open="showGameModeModal" @success="loadStatus()" />
+    <SteamPlayerModal v-model:player="selectedSteamPlayer" />
 
     <a-modal
       v-model:open="powerConfirmOpen"

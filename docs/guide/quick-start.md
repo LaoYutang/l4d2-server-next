@@ -32,7 +32,7 @@ bash <(curl -sL l4d2-manage.laoyutang.cn)
 bash <(curl -sL https://raw.githubusercontent.com/LaoYutang/l4d2-server-next/master/manifest/install/manage.sh)
 ```
 
-脚本会引导你填写游戏端口、管理后台端口、Web 密码、RCON 密码、Tickrate、VAC 模式和可选的 Steam API Key。Steam API Key 只用于首页玩家列表的 L4D2 游戏时长查询，不影响玩家统计的服务器在线时长。
+脚本会引导你填写游戏端口、管理后台端口、Web 密码、RCON 密码、Tickrate 和 VAC 模式。
 
 安装完成后，用你在脚本中填写的管理后台端口访问面板。例如管理端口填写 `27020` 时访问：
 

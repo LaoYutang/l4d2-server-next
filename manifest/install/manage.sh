@@ -6,7 +6,7 @@
 set -o pipefail
 
 # ─── 常量 ───
-readonly SCRIPT_VERSION="1.1.1"
+readonly SCRIPT_VERSION="1.1.2"
 readonly BASE_DIR="/data/l4d2"
 readonly CONFIG_DIR="${BASE_DIR}/.config"
 readonly INSTANCE_DIR="${CONFIG_DIR}/instances"
@@ -213,7 +213,6 @@ save_instance_config() {
         printf 'RCON_PASSWORD=%q\n' "$RCON_PASSWORD"
         printf 'TICK=%s\n' "$TICK"
         printf 'VAC=%s\n' "$VAC"
-        printf 'STEAM_API_KEY=%q\n' "$STEAM_API_KEY"
         printf 'BIND_MOUNT=%s\n' "${BIND_MOUNT:-false}"
         printf 'BIND_DATA_DIR=%q\n' "${BIND_DATA_DIR:-}"
         printf 'BIND_PLUGINS_DIR=%q\n' "${BIND_PLUGINS_DIR:-}"
@@ -335,7 +334,7 @@ generate_compose() {
         printf '%s\n' "services:"
 
         for name in $instances; do
-            local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC STEAM_API_KEY BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR
+            local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR
             # shellcheck source=/dev/null
             source "${INSTANCE_DIR}/${name}.conf" || fatal_error "无法读取实例配置：${name}"
 
@@ -385,7 +384,6 @@ generate_compose() {
             list_env "L4D2_RCON_PASSWORD" "${RCON_PASSWORD}"
             list_env "L4D2_RCON_URL" "${name}:${GAME_PORT}"
             list_env "L4D2_GAME_PATH" "/left4dead2"
-            list_env "STEAM_API_KEY" "${STEAM_API_KEY}"
             printf '%s\n' "    networks:"
             printf '%s\n' "      - l4d2-network"
             printf '%s\n' "    logging:"
@@ -628,8 +626,6 @@ try_import_existing() {
 
         ADMIN_PASSWORD=$(_get_compose_env "$manager_block" "L4D2_MANAGER_PASSWORD")
 
-        STEAM_API_KEY=$(_get_compose_env "$manager_block" "STEAM_API_KEY")
-
         # 面板端口：在 manager 服务块的 ports 中找 HOST_PORT:27020
         MANAGER_PORT=$(echo "$manager_block" | grep -oE '[0-9]+:27020' | cut -d: -f1 | head -1)
         MANAGER_PORT="${MANAGER_PORT:-27020}"
@@ -735,7 +731,6 @@ quick_setup() {
     esac
 
     VAC="false"
-    STEAM_API_KEY=""
     RCON_PASSWORD=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)
 
     # 确认
@@ -850,13 +845,7 @@ add_instance() {
         VAC="false"
     fi
 
-    # ── 5. Steam API Key ──
-    echo ""
-    echo -e "  ${DIM}Steam API Key 用于查询玩家游戏时长${NC}"
-    echo -e "  ${DIM}获取地址: https://steamcommunity.com/dev/apikey${NC}"
-    STEAM_API_KEY=$(read_input "Steam API Key (可选，回车跳过)" "") || exit 1
-
-    # ── 6. 具名卷 bind 模式 ──
+    # ── 5. 具名卷 bind 模式 ──
     echo ""
     echo -e "  ${YELLOW}⚠  高级选项：Bind 挂载模式${NC}"
     echo -e "  ${DIM}用途：将游戏/插件数据目录挂载到其他数据盘（如 /mnt/data）或多个实例绑定相同目录${NC}"
@@ -874,10 +863,10 @@ add_instance() {
         mkdir -p "$BIND_DATA_DIR" "$BIND_PLUGINS_DIR" || fatal_error "创建 bind 挂载目录失败。"
     fi
 
-    # ── 7. 自动生成 RCON 密码 ──
+    # ── 6. 自动生成 RCON 密码 ──
     RCON_PASSWORD=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)
 
-    # ── 8. 确认 ──
+    # ── 7. 确认 ──
     print_section "配置确认 [${name}]"
     echo ""
     echo -e "  实例名称:      ${BOLD}${name}${NC}"
@@ -1069,11 +1058,9 @@ _edit_manager() {
         echo ""
         echo -e "  ${CYAN}当前配置:${NC}"
         echo -e "    面板端口:      ${BOLD}${MANAGER_PORT}${NC}"
-        echo -e "    Steam API Key: ${BOLD}${STEAM_API_KEY:-(未设置)}${NC}"
         echo ""
         print_menu_item "1" "修改面板端口"        "当前: ${MANAGER_PORT}"
         print_menu_item "2" "修改管理密码"        "当前已设置"
-        print_menu_item "3" "修改 Steam API Key"  "当前: ${STEAM_API_KEY:-(未设置)}"
         echo ""
         print_menu_item "0" "返回"
         echo ""
@@ -1121,19 +1108,6 @@ _edit_manager() {
                     fi
                 fi
                 press_enter ;;
-            3)
-                echo ""
-                echo -e "  ${DIM}当前 Steam API Key: ${BOLD}${STEAM_API_KEY:-(未设置)}${NC}"
-                echo -e "  ${DIM}获取地址: https://steamcommunity.com/dev/apikey${NC}"
-                local new_key
-                new_key=$(read_input "输入新值 (回车清空)" "") || exit 1
-                STEAM_API_KEY="$new_key"
-                if [[ -n "$STEAM_API_KEY" ]]; then
-                    print_success "Steam API Key 已更新"
-                else
-                    print_success "Steam API Key 已清空"
-                fi
-                press_enter ;;
             0) return ;;
             *) print_error "无效选择"; press_enter ;;
         esac
@@ -1150,7 +1124,7 @@ edit_instance() {
     target=$(select_instance "选择要修改的实例") || return
 
     # 加载当前配置到局部变量
-    local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC STEAM_API_KEY
+    local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
     # shellcheck source=/dev/null
     source "${INSTANCE_DIR}/${target}.conf"
 
@@ -1164,7 +1138,7 @@ edit_instance() {
         echo -e "    面板端口: ${BOLD}${MANAGER_PORT}${NC}"
         echo ""
         print_menu_item "1" "游戏服务器设置"   "端口 / Tick / VAC"
-        print_menu_item "2" "管理面板设置"     "端口 / 密码 / Steam Key"
+        print_menu_item "2" "管理面板设置"     "端口 / 密码"
         echo ""
         print_menu_item "s" "保存并重启实例"
         print_menu_item "0" "放弃并返回"
