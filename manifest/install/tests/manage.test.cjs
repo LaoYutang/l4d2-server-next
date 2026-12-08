@@ -7,23 +7,29 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 
-const source = fs.readFileSync(path.join(__dirname, '..', 'manage.sh'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '..', 'manage.sh'), 'utf8').replace(/\r\n/g, '\n');
 const bash = process.env.BASH_TEST_EXECUTABLE || 'bash';
 const tempRoot = process.env.L4D2_TEST_TMPDIR || os.tmpdir();
 const quote = value => "'" + value.replace(/'/g, "'\\''") + "'";
 const shellPath = value => value.replace(/\\/g, '/');
 const prefix = '9\nn\nTEST_PASSWORD\nTEST_PASSWORD\n\n\n\n';
+const legacyKey = 'SYNTHETIC_LEGACY_TEST_KEY';
 const mocks = String.raw`
 id() { printf '%s\n' "$TEST_UID"; }
 clear() { printf 'TRACE_CLEAR\n'; }
 print_banner() { :; }
 print_menu_item() { :; }
-try_import_existing() { :; }
 create_symlinks() { printf 'MOCK_SYMLINKS\n'; }
 install_docker() { printf 'UNEXPECTED_INSTALL\n' >&2; exit 97; }
 curl() { printf 'UNEXPECTED_NETWORK\n' >&2; exit 97; }
 systemctl() { printf 'UNEXPECTED_SERVICE\n' >&2; exit 97; }
-tr() { printf 'TEST_RCON_ONLY'; }
+tr() {
+    if [[ "$*" == '-dc A-Za-z0-9' ]]; then
+        printf 'TEST_RCON_ONLY'
+    else
+        command tr "$@"
+    fi
+}
 mkdir() {
     if [[ "$TEST_FAILURE" == init || ( "$TEST_FAILURE" == bind && "$*" == *bind-data* ) ]]; then
         printf 'MOCK_MKDIR_PERMISSION_DENIED\n' >&2
@@ -53,7 +59,7 @@ docker() {
 seed_instance() {
     ensure_dirs
     GAME_PORT=27015 MANAGER_PORT=27020 ADMIN_PASSWORD=TEST_ONLY RCON_PASSWORD=TEST_ONLY
-    TICK=100 VAC=false STEAM_API_KEY=''
+    TICK=100 VAC=false
     save_instance_config l4d2
 }
 `;
@@ -61,6 +67,8 @@ seed_instance() {
 function run({ input = '', entry = 'main', failure = '', uid = '0', fixture = '' } = {}) {
   const root = fs.mkdtempSync(path.join(tempRoot, 'l4d2-manage-test-'));
   const base = path.join(root, 'base');
+  const config = path.join(base, '.config', 'instances', 'l4d2.conf');
+  const compose = path.join(base, 'docker-compose.yaml');
   try {
     assert.equal((source.match(/^readonly BASE_DIR=.*$/gm) || []).length, 1);
     assert.match(source, /\nmain "\$@"\s*$/);
@@ -72,9 +80,37 @@ function run({ input = '', entry = 'main', failure = '', uid = '0', fixture = ''
     const scriptPath = path.join(root, 'harness.sh');
     fs.writeFileSync(scriptPath, script);
     if (fixture === 'config_directory') {
-      fs.mkdirSync(path.join(base, '.config', 'instances', 'l4d2.conf'), { recursive: true });
+      fs.mkdirSync(config, { recursive: true });
     } else if (fixture === 'compose_directory') {
-      fs.mkdirSync(path.join(base, 'docker-compose.yaml'), { recursive: true });
+      fs.mkdirSync(compose, { recursive: true });
+    } else if (fixture === 'legacy_config') {
+      fs.mkdirSync(path.dirname(config), { recursive: true });
+      fs.writeFileSync(config, `GAME_PORT=27016
+MANAGER_PORT=27021
+ADMIN_PASSWORD=TEST_ADMIN
+RCON_PASSWORD=TEST_RCON
+TICK=60
+VAC=true
+STEAM_API_KEY=${legacyKey}
+`);
+    } else if (fixture === 'legacy_compose') {
+      fs.mkdirSync(base);
+      fs.writeFileSync(compose, `services:
+  l4d2:
+    image: laoyutang/l4d2-pure:latest
+    environment:
+      - L4D2_PORT=27016
+      - L4D2_RCON_PASSWORD=TEST_RCON
+      - L4D2_TICK=60
+      - L4D2_VAC=true
+  l4d2-manager:
+    image: laoyutang/l4d2-manager-next:latest
+    ports:
+      - "27021:27020"
+    environment:
+      - L4D2_MANAGER_PASSWORD=TEST_ADMIN
+      - STEAM_API_KEY=${legacyKey}
+`);
     }
     const env = { ...process.env, BASH_ENV: '/dev/null', ENV: '/dev/null',
       LC_ALL: 'C.UTF-8', TEST_FAILURE: failure, TEST_UID: uid };
@@ -85,8 +121,10 @@ function run({ input = '', entry = 'main', failure = '', uid = '0', fixture = ''
     });
     assert.ifError(result.error);
     assert.doesNotMatch(result.stderr, /UNEXPECTED_/);
+    const readFile = name => fs.statSync(name, { throwIfNoEntry: false })?.isFile()
+      ? fs.readFileSync(name, 'utf8') : '';
     return { ...result, baseExists: fs.existsSync(base),
-      configExists: fs.existsSync(path.join(base, '.config', 'instances', 'l4d2.conf')),
+      configExists: fs.existsSync(config), config: readFile(config), compose: readFile(compose),
       deployCalls: (result.stdout.match(/MOCK_DOCKER_DEPLOY/g) || []).length,
       clearCalls: (result.stdout.match(/TRACE_CLEAR/g) || []).length };
   } finally {
@@ -97,8 +135,8 @@ function run({ input = '', entry = 'main', failure = '', uid = '0', fixture = ''
   }
 }
 
-test('script version is 1.1.1', () => {
-  assert.match(source, /^readonly SCRIPT_VERSION="1\.1\.1"$/m);
+test('script version is 1.1.2', () => {
+  assert.match(source, /^readonly SCRIPT_VERSION="1\.1\.2"$/m);
 });
 
 for (const [label, input, defaultValue, accepted] of [
@@ -138,6 +176,7 @@ for (const answer of ['y', 'Y', '']) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.deployCalls, 1);
     assert.equal(result.configExists, true);
+    assert.doesNotMatch(result.config + result.compose, /STEAM_API_KEY/);
     assert.match(result.stdout, /安装完成/);
   });
 }
@@ -204,7 +243,7 @@ for (const [label, input] of [
 
 test('add instance also stops on Docker failure', () => {
   const result = run({ entry: 'ensure_dirs\nadd_instance', failure: 'docker',
-    input: 'TEST_ONLY\nTEST_ONLY\n\n\n\nn\n\nn\ny\n' });
+    input: 'TEST_ONLY\nTEST_ONLY\n\n\n\nn\nn\ny\n' });
   assert.equal(result.status, 1);
   assert.equal(result.deployCalls, 1);
   assert.match(result.stderr, /MOCK_COMPOSE_ORIGINAL_ERROR_EXIT_42[\s\S]*启动失败/);
@@ -213,7 +252,7 @@ test('add instance also stops on Docker failure', () => {
 
 test('bind directory failure stops before saving or deploying', () => {
   const result = run({ entry: 'ensure_dirs\nadd_instance', failure: 'bind',
-    input: 'TEST_ONLY\nTEST_ONLY\n\n\n\nn\n\ny\n./bind-data\n./bind-plugins\ny\n' });
+    input: 'TEST_ONLY\nTEST_ONLY\n\n\n\nn\ny\n./bind-data\n./bind-plugins\ny\n' });
   assert.equal(result.status, 1);
   assert.equal(result.deployCalls, 0);
   assert.equal(result.configExists, false);
@@ -228,6 +267,22 @@ test('edit-and-restart retains deployment errors', () => {
   assert.match(result.stderr, /MOCK_COMPOSE_ORIGINAL_ERROR_EXIT_42[\s\S]*重启失败/);
   assert.doesNotMatch(result.stdout, /已更新并重启/);
 });
+
+for (const [fixture, entry, input, deployCalls] of [
+  ['legacy_config', 'select_instance() { echo l4d2; }\nedit_instance', '2\n0\ns\ny\n\n', 1],
+  ['legacy_compose', 'try_import_existing', '', 0]
+]) {
+  test(fixture + ' retains instance settings without keeping the old Steam API key', () => {
+    const result = run({ fixture, entry, input });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.deployCalls, deployCalls);
+    assert.match(result.config, /^GAME_PORT=27016\nMANAGER_PORT=27021\nADMIN_PASSWORD=TEST_ADMIN\nRCON_PASSWORD=TEST_RCON\nTICK=60\nVAC=true$/m);
+    assert.match(result.compose, /"27021:27020"/);
+    assert.match(result.compose, /L4D2_MANAGER_PASSWORD=TEST_ADMIN/);
+    assert.doesNotMatch(result.config + result.compose, /STEAM_API_KEY/);
+    assert.ok(!(result.stdout + result.stderr).includes(legacyKey));
+  });
+}
 
 test('rebuild retains deployment errors without returning to the menu', () => {
   const result = run({ entry: 'seed_instance\nmenu_images', failure: 'docker', input: '6\n\n0\n' });
