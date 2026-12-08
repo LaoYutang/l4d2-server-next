@@ -19,7 +19,6 @@ set L4D2_GAME_PATH=D:\SteamCMD\steamapps\common\Left 4 Dead 2 Dedicated Server\l
 set L4D2_RCON_URL=127.0.0.1:27015
 set L4D2_RCON_PASSWORD=游戏服RCON密码
 set L4D2_RESTART_BY_RCON=true
-set STEAM_API_KEY=
 ```
 
 `L4D2_GAME_PATH` 必须指向 `left4dead2` 游戏目录本身，而不是上一级安装目录。

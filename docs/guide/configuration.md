@@ -17,7 +17,8 @@
 | `L4D2_STOP_CMD` | 管理器执行的自定义停止命令，与启动命令成对配置。 | 空 |
 | `L4D2_CONTAINER_NAME` | Docker 默认启动、停止和重启操作使用的游戏服容器名。 | `l4d2` |
 | `L4D2_PLUGIN_STORE_PATH` | 插件库数据目录。 | `./plugins` |
-| `STEAM_API_KEY` | 首页玩家列表中查询 Steam 账号的 L4D2 游戏时长。 | 空 |
+
+升级面板后，首页的 Steam 玩家资料由浏览器直接查询，旧部署中的 `STEAM_API_KEY` 可以移除。仍直接调用管理器旧接口 `/getUserPlaytime` 的自定义集成需要为该接口保留此变量。
 
 ### 游戏服启停
 
