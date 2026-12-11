@@ -62,8 +62,10 @@
   const authStore = useAuthStore();
   const isAdmin = computed(() => authStore.isAdmin);
   const activeTab = ref('server');
+  const pluginBackupList = ref<InstanceType<typeof PluginConfigBackupList> | null>(null);
 
   const loading = ref(false);
+  const refreshing = computed(() => activeTab.value === 'server' ? loading.value : pluginBackupList.value?.loading ?? false);
   const backups = ref<BackupInfo[]>([]);
   const creating = ref(false);
   const newBackupName = ref('');
@@ -197,6 +199,11 @@
     } finally {
       loading.value = false;
     }
+  };
+
+  const refreshActiveBackupList = () => {
+    if (activeTab.value === 'server') return fetchBackups();
+    return pluginBackupList.value?.loadBackups();
   };
 
   const handleCreate = async () => {
@@ -333,8 +340,8 @@
 <template>
   <div class="space-y-6 p-4 md:p-6">
     <!-- Header -->
-    <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-      <div>
+    <div class="flex justify-between items-start md:items-center gap-4">
+      <div class="min-w-0">
         <h1 class="text-2xl font-bold text-gray-800 dark:text-gray-100 flex items-center gap-2">
           <SaveFilled /> 备份管理
         </h1>
@@ -342,16 +349,14 @@
           备份和还原插件配置、管理员列表、服务器信息及服务器配置（仅备份插件名与配置，不备份插件本身）
         </p>
       </div>
-      <div v-if="activeTab === 'server'" class="flex gap-2">
-        <a-button
-          @click="fetchBackups"
-          :loading="loading"
-          class="!flex !items-center !justify-center"
-        >
-          <template #icon><ReloadOutlined /></template>
-          刷新
-        </a-button>
-      </div>
+      <a-button
+        @click="refreshActiveBackupList"
+        :loading="refreshing"
+        class="!flex !items-center !justify-center shrink-0"
+      >
+        <template #icon><ReloadOutlined /></template>
+        刷新
+      </a-button>
     </div>
 
     <a-tabs v-model:active-key="activeTab" :tab-bar-style="isAdmin ? undefined : { display: 'none' }">
@@ -750,7 +755,7 @@
         </div>
       </a-tab-pane>
       <a-tab-pane v-if="isAdmin" key="plugin-config" tab="插件配置">
-        <PluginConfigBackupList />
+        <PluginConfigBackupList ref="pluginBackupList" />
       </a-tab-pane>
     </a-tabs>
 
