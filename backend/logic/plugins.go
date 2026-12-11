@@ -39,6 +39,7 @@ type Plugin struct {
 type PluginConfig struct {
 	Name           string         `yaml:"name"`
 	Files          []string       `yaml:"files"`
+	DeploymentID   string         `yaml:"deployment_id,omitempty"`
 	DeploymentMode string         `yaml:"deployment_mode,omitempty"`
 	VPKFile        string         `yaml:"vpk_file,omitempty"`
 	ConfigFiles    []string       `yaml:"config_files,omitempty"`

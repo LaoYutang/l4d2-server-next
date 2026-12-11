@@ -218,6 +218,7 @@
 
   const configModalVisible = ref(false);
   const currentConfigPlugin = ref('');
+  const currentConfigPluginType = ref<Plugin['type']>('unknown');
   const detailModalVisible = ref(false);
   const currentDetailPlugin = ref('');
   const currentDetailIsStore = ref(false);
@@ -1090,6 +1091,7 @@
       return;
     }
     currentConfigPlugin.value = plugin.name;
+    currentConfigPluginType.value = plugin.type;
     if (plugin.config_mode === 'text') textConfigOpen.value = true;
     else configModalVisible.value = true;
   };
@@ -2090,7 +2092,11 @@
       </template>
     </a-modal>
 
-    <PluginConfigModal v-model:open="configModalVisible" :plugin-name="currentConfigPlugin" />
+    <PluginConfigModal
+      v-model:open="configModalVisible"
+      :plugin-name="currentConfigPlugin"
+      :plugin-type="currentConfigPluginType"
+    />
 
     <TextFileEditorModal
       v-model:open="textConfigOpen" :title="'配置插件: ' + currentConfigPlugin"
