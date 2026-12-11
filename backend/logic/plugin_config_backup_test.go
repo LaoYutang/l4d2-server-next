@@ -3,6 +3,7 @@ package logic
 import (
 	"encoding/json"
 	"errors"
+	"l4d2-manager-next/consts"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,12 @@ import (
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
+
+func setupPluginConfigBackupTestPaths(t *testing.T) (string, string) {
+	t.Helper()
+	useTemporaryBackupDataPath(t)
+	return setupPluginTestPaths(t)
+}
 
 func installConfigBackupTestPlugin(t *testing.T, store, name, smx string, configs map[string]string) {
 	t.Helper()
@@ -34,7 +41,7 @@ func onlyPluginConfigBackupTarget(t *testing.T, id string) PluginConfigBackupTar
 }
 
 func TestPluginConfigBackupSupportsMIXWithoutTouchingNUTFiles(t *testing.T) {
-	store, game := setupPluginTestPaths(t)
+	store, game := setupPluginConfigBackupTestPaths(t)
 	const name, cfg = "Mixed plugin", "mixed.cfg"
 	const scriptPath, scriptContent = "scripts/vscripts/mixed.nut", "// Mixed script"
 	const otherConfig, otherContent = "cfg/mixed.cfg", "mixed_option \"outside CVAR scope\"\n"
@@ -95,7 +102,7 @@ func TestPluginConfigBackupSupportsMIXWithoutTouchingNUTFiles(t *testing.T) {
 }
 
 func TestPluginConfigBackupAppliesSelectedValuesToReplacement(t *testing.T) {
-	store, game := setupPluginTestPaths(t)
+	store, game := setupPluginConfigBackupTestPaths(t)
 	const name, file = "Same plugin", "source.cfg"
 	const replacement = "Renamed package"
 	const initial = "pace \"1\"\r\nremoved \"1\"\r\nbounded \"1\"\r\nsame \"2\"\r\nambiguous \"3\"\r\n"
@@ -185,7 +192,7 @@ func TestPluginConfigBackupAppliesSelectedValuesToReplacement(t *testing.T) {
 }
 
 func TestPluginConfigBackupNeedsFreshPreviewAndRejectsSharedFiles(t *testing.T) {
-	store, game := setupPluginTestPaths(t)
+	store, game := setupPluginConfigBackupTestPaths(t)
 	const name, file = "Single source", "l4d_source.cfg"
 	installConfigBackupTestPlugin(t, store, name, "l4d2_source", nil)
 	gameConfig := filepath.Join(game, sourceModConfigDir, file)
@@ -251,7 +258,7 @@ func TestPluginConfigBackupNeedsFreshPreviewAndRejectsSharedFiles(t *testing.T) 
 }
 
 func TestPluginConfigBackupPreservesGBKAndRejectsUnrepresentableValues(t *testing.T) {
-	store, game := setupPluginTestPaths(t)
+	store, game := setupPluginConfigBackupTestPaths(t)
 	const name, file = "GBK", "gbk.cfg"
 	installConfigBackupTestPlugin(t, store, name, "gbk", map[string]string{file: "first \"旧值\"\nsecond \"😀\"\n"})
 	backup, err := CreatePluginConfigBackup(name, "", []PluginConfigBackupItemKey{{file, "first"}, {file, "second"}})
@@ -279,7 +286,7 @@ func TestPluginConfigBackupPreservesGBKAndRejectsUnrepresentableValues(t *testin
 }
 
 func TestPluginConfigBackupBindsPreviewToSelectedDeployment(t *testing.T) {
-	store, game := setupPluginTestPaths(t)
+	store, game := setupPluginConfigBackupTestPaths(t)
 	const name, file, initial = "Explicit target", "explicit.cfg", "explicit_option \"1\"\n"
 	installConfigBackupTestPlugin(t, store, name, "explicit", map[string]string{file: initial})
 	if err := SavePluginConfig(file, map[string]string{"explicit_option": "5"}); err != nil {
@@ -338,7 +345,7 @@ func TestPluginConfigBackupBindsPreviewToSelectedDeployment(t *testing.T) {
 }
 
 func TestPluginConfigBackupPreviewTokenCannotBeUsedForAnotherEligibleTarget(t *testing.T) {
-	store, game := setupPluginTestPaths(t)
+	store, game := setupPluginConfigBackupTestPaths(t)
 	const name, fileA, fileB = "Original", "a.cfg", "b.cfg"
 	const defaultsA, defaultsB = "a_option \"1\"\n", "b_option \"1\"\n"
 	installConfigBackupTestPlugin(t, store, name, "original", map[string]string{fileA: defaultsA, fileB: defaultsB})
@@ -384,7 +391,7 @@ func TestPluginConfigBackupPreviewTokenCannotBeUsedForAnotherEligibleTarget(t *t
 }
 
 func TestPluginConfigBackupUsesExistingBackupAndLegacyDeployment(t *testing.T) {
-	store, game := setupPluginTestPaths(t)
+	store, game := setupPluginConfigBackupTestPaths(t)
 	const name, file, id = "Legacy plugin", "legacy.cfg", "ec8616ad-d1b9-4dc3-a5a0-118a25a7472c"
 	const smx = "addons/sourcemod/plugins/legacy.smx"
 	putPlugin(t, store, name, map[string]string{smx: "fixture", "cfg/sourcemod/" + file: "legacy_option \"1\"\n"})
@@ -393,11 +400,25 @@ func TestPluginConfigBackupUsesExistingBackupAndLegacyDeployment(t *testing.T) {
 	writeTestFile(t, gameConfig, "legacy_option \"1\"\n")
 	writeTestFile(t, filepath.Join(store, ConfigFileName),
 		"enabled_plugins:\n  - name: Legacy plugin\n    files: ["+smx+", cfg/sourcemod/"+file+"]\n")
-	writeTestFile(t, filepath.Join(store, pluginConfigBackupFile), `[
+	legacyData := `[
 		{"id":"ec8616ad-d1b9-4dc3-a5a0-118a25a7472c","plugin_name":"Legacy plugin",
 		 "author":"Earlier author","version":"1.2","created_at":1,"item_count":1,
 		 "items":[{"file_name":"legacy.cfg","name":"legacy_option","value":"4"}]}
-	]`)
+	]`
+	pluginStoreCopy := filepath.Join(store, pluginConfigBackupFile)
+	const separateFile = "plugin library content outside the backup store"
+	writeTestFile(t, pluginStoreCopy, separateFile)
+	if err := MigrateWholeBackupStorage(); err != nil {
+		t.Fatalf("startup must ignore the plugin store JSON: %v", err)
+	}
+	if backups, err := ListPluginConfigBackups(""); err != nil || len(backups) != 0 {
+		t.Fatalf("plugin backups before the data file exists: %+v, %v", backups, err)
+	}
+	dataPath := filepath.Join(consts.ManagerDataPath, pluginConfigBackupFile)
+	if _, err := os.Stat(dataPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected single-plugin migration: %v", err)
+	}
+	writeTestFile(t, dataPath, legacyData)
 
 	candidates, err := ListPluginConfigBackupCandidates(name)
 	if err != nil || len(candidates) != 1 {
@@ -432,9 +453,12 @@ func TestPluginConfigBackupUsesExistingBackupAndLegacyDeployment(t *testing.T) {
 	}
 	assertLegacyLabels := func() {
 		t.Helper()
-		fileContents := string(mustReadPluginFile(t, filepath.Join(store, pluginConfigBackupFile)))
+		fileContents := string(mustReadPluginFile(t, dataPath))
 		if !strings.Contains(fileContents, "\"author\": \"Earlier author\"") || !strings.Contains(fileContents, "\"version\": \"1.2\"") {
-			t.Fatalf("older fields were removed from disk: %s", fileContents)
+			t.Fatalf("older fields were removed from existing storage: %s", fileContents)
+		}
+		if got := string(mustReadPluginFile(t, pluginStoreCopy)); got != separateFile {
+			t.Fatalf("plugin store file was changed: %s", got)
 		}
 	}
 	assertLegacyLabels()

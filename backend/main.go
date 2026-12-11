@@ -20,6 +20,9 @@ func main() {
 	if err := logic.InitPluginMetadata(); err != nil {
 		log.Printf("plugin metadata initialization: %v", err)
 	}
+	if err := logic.MigrateWholeBackupStorage(); err != nil {
+		log.Printf("whole backup storage migration: %v", err)
+	}
 	// Initialize DB if enabled
 	db.InitDB()
 	db.InitPlayerStatsDB()

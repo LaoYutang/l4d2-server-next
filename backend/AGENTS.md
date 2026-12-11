@@ -85,12 +85,14 @@ backend/
 | `auth.db` + `auth.key` | 授权码指纹、有效期、撤销、登录记录和自助冷却；旧 JWT 全部失效 |
 | `manager_config.json` | 自助授权、统计、监控历史、VPK 精简、热重载命令、Steam CDN IP、磁盘使用率上限 |
 | `access_control.json` | 可信代理与面板黑白名单，带 revision |
+| `backups.yaml` | 整服备份记录 |
+| `.plugin-config-backups.json` | 单插件配置备份记录 |
 | `map_vpk_inspections.json` | 地图 VPK 检查缓存 |
 | `monitor.db` | 性能历史 |
 | `player_stats.db` | 玩家采样、别名和在线时长 |
 | `audit.db` | 操作审计 |
 
-插件状态、备份和 SourceMod 配置位于游戏目录或 addons 目录，不属于 `data/`。修改持久化格式时同时考虑旧数据迁移、原子替换、损坏恢复和并发读写。
+插件启用状态和插件包位于插件库，部署后的 SourceMod 配置位于游戏目录。`data/backups.yaml` 缺失时，管理器启动会校验并复制插件库中的旧 `backups.yaml`，保留旧文件。单插件配置备份直接写入 `data/`。修改持久化格式时同时考虑旧数据迁移、原子替换、损坏恢复和并发读写。
 
 ## CONVENTIONS
 

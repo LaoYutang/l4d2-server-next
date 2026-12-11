@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"l4d2-manager-next/logic"
 	"l4d2-manager-next/middlewares"
 
 	"github.com/gin-gonic/gin"
@@ -37,7 +36,7 @@ func TestPluginConfigBackupRoutesRequireAdmin(t *testing.T) {
 
 func TestPluginConfigBackupRestoreRequiresExplicitTarget(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	t.Setenv(logic.PluginStorePathEnv, t.TempDir())
+	setupControllerBackupStorage(t)
 	router := gin.New()
 	router.Use(func(c *gin.Context) { c.Set("role", middlewares.RoleAdmin) })
 	router.POST("/preview", PreviewPluginConfigBackup)
