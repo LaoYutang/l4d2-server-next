@@ -4,9 +4,13 @@ import (
 	"fmt"
 	"l4d2-manager-next/consts"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
+
+const sourceModConfigDir = "cfg/sourcemod"
 
 type pluginConfigPathPair struct {
 	PluginDir string
@@ -35,12 +39,8 @@ func getPluginConfigCandidates(pluginName string) map[string]bool {
 			for _, entry := range entries {
 				if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".smx") {
 					baseName := strings.TrimSuffix(entry.Name(), ".smx")
-					candidateConfigs[baseName+".cfg"] = true
-
-					if strings.HasPrefix(baseName, "l4d2_") {
-						candidateConfigs["l4d_"+strings.TrimPrefix(baseName, "l4d2_")+".cfg"] = true
-					} else if strings.HasPrefix(baseName, "l4d_") {
-						candidateConfigs["l4d2_"+strings.TrimPrefix(baseName, "l4d_")+".cfg"] = true
+					for _, file := range sourceModConfigNames(baseName) {
+						candidateConfigs[file] = true
 					}
 				}
 			}
@@ -56,6 +56,48 @@ func getPluginConfigCandidates(pluginName string) map[string]bool {
 	}
 
 	return candidateConfigs
+}
+
+func sourceModConfigNames(smxBase string) []string {
+	names := []string{smxBase + ".cfg"}
+	switch {
+	case strings.HasPrefix(smxBase, "l4d2_"):
+		return append(names, "l4d_"+strings.TrimPrefix(smxBase, "l4d2_")+".cfg")
+	case strings.HasPrefix(smxBase, "l4d_"):
+		return append(names, "l4d2_"+strings.TrimPrefix(smxBase, "l4d_")+".cfg")
+	default:
+		return names
+	}
+}
+
+type pluginConfigFileClaim struct {
+	bundled bool
+	smx     []string
+}
+
+func deployedPluginConfigClaims(record PluginConfig) map[string]pluginConfigFileClaim {
+	result := make(map[string]pluginConfigFileClaim)
+	for _, file := range slices.Concat(record.Files, record.ConfigFiles) {
+		clean, err := cleanPluginPath(file)
+		if err != nil {
+			continue
+		}
+		switch {
+		case strings.EqualFold(path.Dir(clean), sourceModConfigDir) && strings.EqualFold(path.Ext(clean), ".cfg"):
+			name := path.Base(clean)
+			claim := result[name]
+			claim.bundled = true
+			result[name] = claim
+		case strings.EqualFold(path.Dir(clean), SMXPluginRelDir) && strings.EqualFold(path.Ext(clean), ".smx"):
+			base := strings.TrimSuffix(path.Base(clean), path.Ext(clean))
+			for _, name := range sourceModConfigNames(base) {
+				claim := result[name]
+				claim.smx = append(claim.smx, clean)
+				result[name] = claim
+			}
+		}
+	}
+	return result
 }
 
 func readServerPluginConfigCvars(cfgName string) []CvarConfig {
@@ -98,6 +140,7 @@ func GetPluginConfigs(pluginName string) ([]PluginConfigFile, error) {
 }
 
 func SavePluginConfig(configName string, updates map[string]string) error {
+	defer acquirePluginOperation()()
 	// Security check: configName should be just a filename, no paths
 	if strings.Contains(configName, "/") || strings.Contains(configName, "\\") {
 		return fmt.Errorf("invalid config name")

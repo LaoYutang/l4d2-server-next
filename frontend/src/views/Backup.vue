@@ -15,6 +15,7 @@
     SaveOutlined as SaveFilled,
   } from '@ant-design/icons-vue';
   import { api, type PluginTextBackup, type TextConfigDocument } from '../services/api';
+  import PluginConfigBackupList from '../components/PluginConfigBackupList.vue';
   import TextFileEditorModal from '../components/TextFileEditorModal.vue';
   import { useAuthStore } from '../stores/auth';
 
@@ -60,6 +61,7 @@
 
   const authStore = useAuthStore();
   const isAdmin = computed(() => authStore.isAdmin);
+  const activeTab = ref('server');
 
   const loading = ref(false);
   const backups = ref<BackupInfo[]>([]);
@@ -340,7 +342,7 @@
           备份和还原插件配置、管理员列表、服务器信息及服务器配置（仅备份插件名与配置，不备份插件本身）
         </p>
       </div>
-      <div class="flex gap-2">
+      <div v-if="activeTab === 'server'" class="flex gap-2">
         <a-button
           @click="fetchBackups"
           :loading="loading"
@@ -352,6 +354,9 @@
       </div>
     </div>
 
+    <a-tabs v-model:active-key="activeTab" :tab-bar-style="isAdmin ? undefined : { display: 'none' }">
+      <a-tab-pane key="server" tab="整服备份">
+        <div class="space-y-6">
     <!-- Action Bar -->
     <div v-if="isAdmin" class="flex items-center gap-2 flex-wrap">
       <template v-if="showCreateInput">
@@ -741,6 +746,13 @@
         </div>
       </a-card>
     </div>
+
+        </div>
+      </a-tab-pane>
+      <a-tab-pane v-if="isAdmin" key="plugin-config" tab="插件配置">
+        <PluginConfigBackupList />
+      </a-tab-pane>
+    </a-tabs>
 
     <!-- Detail Modal -->
     <a-modal
