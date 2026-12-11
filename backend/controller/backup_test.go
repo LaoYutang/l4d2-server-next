@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"l4d2-manager-next/consts"
 	"l4d2-manager-next/logic"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +15,18 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func setupControllerBackupStorage(t *testing.T) string {
+	t.Helper()
+	oldDataPath := consts.ManagerDataPath
+	consts.ManagerDataPath = t.TempDir()
+	t.Cleanup(func() { consts.ManagerDataPath = oldDataPath })
+	t.Setenv(logic.PluginStorePathEnv, t.TempDir())
+	return consts.ManagerDataPath
+}
+
 func TestBackupServerConfigMasksSteamGroupForGuest(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	storePath := t.TempDir()
-	t.Setenv(logic.PluginStorePathEnv, storePath)
+	dataPath := setupControllerBackupStorage(t)
 	const steamGroup = "123456789"
 	backupData := `backups:
   - name: secret-test
@@ -28,7 +37,7 @@ func TestBackupServerConfigMasksSteamGroupForGuest(t *testing.T) {
       lobby_connect_only: true
       steam_group: "` + steamGroup + `"
 `
-	if err := os.WriteFile(filepath.Join(storePath, logic.BackupFileName), []byte(backupData), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dataPath, logic.BackupFileName), []byte(backupData), 0644); err != nil {
 		t.Fatal(err)
 	}
 

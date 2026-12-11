@@ -84,21 +84,10 @@ type PluginConfigBackupPreview struct {
 }
 
 func readPluginConfigBackups() ([]storedPluginConfigBackup, error) {
-	root, err := os.OpenRoot(getStorePath())
+	data, _, err := readBackupStorageFile(consts.ManagerDataPath, pluginConfigBackupFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	if err := checkPluginFile(root, pluginConfigBackupFile, false); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	data, err := root.ReadFile(pluginConfigBackupFile)
 	if err != nil {
 		return nil, err
 	}
@@ -110,16 +99,11 @@ func readPluginConfigBackups() ([]storedPluginConfigBackup, error) {
 }
 
 func writePluginConfigBackups(backups []storedPluginConfigBackup) error {
-	root, err := os.OpenRoot(getStorePath())
-	if err != nil {
-		return err
-	}
-	defer root.Close()
 	data, err := json.MarshalIndent(backups, "", "  ")
 	if err != nil {
 		return err
 	}
-	return atomicPluginTextWrite(root, pluginConfigBackupFile, data, 0600)
+	return saveBackupStorageFile(pluginConfigBackupFile, data, 0600)
 }
 
 func pluginConfigBackupIndex(backups []storedPluginConfigBackup, id string) (int, error) {

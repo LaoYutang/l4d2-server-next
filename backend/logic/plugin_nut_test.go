@@ -488,6 +488,7 @@ func TestNUTTextConfigRejectsSymlink(t *testing.T) {
 
 func TestNUTBackupRoundTripAndInvalidRestore(t *testing.T) {
 	store, game := setupPluginTestPaths(t)
+	useTemporaryBackupDataPath(t)
 	// All backup helpers must also use the temporary game path.
 	oldAddons := consts.AddonsBasePath
 	consts.AddonsBasePath = filepath.Join(game, "addons")

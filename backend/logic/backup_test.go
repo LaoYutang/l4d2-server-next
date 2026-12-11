@@ -15,6 +15,7 @@ import (
 func setupBackupTestPaths(t *testing.T) string {
 	t.Helper()
 	_, game := setupPluginTestPaths(t)
+	useTemporaryBackupDataPath(t)
 	oldAddons := consts.AddonsBasePath
 	consts.AddonsBasePath = filepath.Join(game, "addons")
 	t.Cleanup(func() { consts.AddonsBasePath = oldAddons })
