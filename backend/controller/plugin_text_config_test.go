@@ -88,10 +88,9 @@ func TestPluginTextConfigAuthorizationAndRevision(t *testing.T) {
 
 func TestPluginBackupTextOnlyVisibleToAdmin(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	store := t.TempDir()
-	t.Setenv(logic.PluginStorePathEnv, store)
+	dataPath := setupControllerBackupStorage(t)
 	data := "backups:\n  - name: backup\n    plugins:\n      - name: P\n        configs: []\n        text_configs:\n          - path: ems/p/settings.cfg\n            content: private-content\n            encoding: utf-8\n"
-	if err := os.WriteFile(filepath.Join(store, logic.BackupFileName), []byte(data), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dataPath, logic.BackupFileName), []byte(data), 0644); err != nil {
 		t.Fatal(err)
 	}
 	for _, role := range []string{"guest", "admin"} {

@@ -1,7 +1,9 @@
 package logic
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"l4d2-manager-next/consts"
 	"os"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 )
 
 const BackupFileName = "backups.yaml"
+const backupFileMode = 0644
 
 var backupMutex sync.Mutex
 
@@ -77,23 +80,50 @@ type BackupInfo struct {
 }
 
 func getBackupPath() string {
-	return filepath.Join(getStorePath(), BackupFileName)
+	return filepath.Join(consts.ManagerDataPath, BackupFileName)
 }
 
 func loadBackupConfig() (*BackupConfig, error) {
-	data, err := os.ReadFile(getBackupPath())
+	data, err := readWholeBackupStorage(false)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return &BackupConfig{}, nil
-		}
 		return nil, err
 	}
+	if data == nil {
+		return &BackupConfig{}, nil
+	}
+	return decodeBackupConfig(data)
+}
 
-	var config BackupConfig
-	if err := yaml.Unmarshal(data, &config); err != nil {
+func decodeBackupConfig(data []byte) (*BackupConfig, error) {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	var document yaml.Node
+	if err := decoder.Decode(&document); err != nil {
 		return nil, err
 	}
-	return &config, nil
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("整服备份存储必须只包含一份 YAML 文档")
+	}
+	if len(document.Content) == 1 && document.Content[0].Kind == yaml.MappingNode {
+		var config BackupConfig
+		if err := document.Decode(&config); err != nil {
+			return nil, err
+		}
+		// A sequence can come from a YAML merge key as well as a direct field.
+		if config.Backups != nil {
+			return &config, nil
+		}
+		fields := document.Content[0].Content
+		for i := 0; i < len(fields); i += 2 {
+			if fields[i].Value == "backups" {
+				return &config, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("整服备份存储缺少 backups 字段")
 }
 
 func saveBackupConfig(config *BackupConfig) error {
@@ -101,7 +131,7 @@ func saveBackupConfig(config *BackupConfig) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(getBackupPath(), data, 0644)
+	return saveBackupStorageFile(BackupFileName, data, backupFileMode)
 }
 
 func ListBackups() ([]BackupInfo, error) {

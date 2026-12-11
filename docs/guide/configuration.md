@@ -45,6 +45,8 @@
 - `auth.key`：授权码指纹密钥，迁移时必须与 `auth.db` 一起保留。
 - `manager_config.json`：自助授权、玩家统计、监控历史、地图精简、地图自动清理等设置。
 - `access_control.json`：面板黑白名单和可信代理配置。
+- `backups.yaml` 保存整服备份记录，升级时可从插件库根目录复制旧文件。
+- `.plugin-config-backups.json` 保存单插件配置备份记录，首次创建备份时生成。
 - `map_lifecycle.json`：正式地图的成功导入时间、锁定状态和文件版本信息。
 - `map_lifecycle.initialized`：地图生命周期存储的初始化身份标记，需与状态文件一起保留。
 - `map_lifecycle.journal.json`：地图文件变更的未完成操作记录，正常完成后清理；异常退出后用于恢复。
@@ -52,7 +54,7 @@
 - `player_stats.db`：玩家在线统计数据。
 - `audit.db`：操作审计历史。
 
-这些数据不属于游戏目录。迁移管理器时，如果希望保留统计、授权码状态、地图锁定和历史监控，请保留该目录；地图生命周期数据还需要与游戏地图目录、`addons/maplist.txt` 保持同一停写时间点，见[备份迁移流程](/operations/migration)。
+保留备份、统计、授权码状态、地图锁定和历史监控时，请停机复制管理器的 `data/` 目录。地图生命周期数据需要与游戏地图目录和 `addons/maplist.txt` 保持同一停写时间点。插件资源仍在插件库目录中，可按需迁移。详见[备份迁移流程](/operations/migration)。
 
 ### 地图自动清理设置
 
