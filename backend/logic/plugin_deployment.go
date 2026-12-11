@@ -183,7 +183,7 @@ func deployPlugin(name string) (returnErr error) {
 		return err
 	}
 	defer tx.finish(&returnErr)
-	record := PluginConfig{Name: name, DeploymentMode: "loose", Files: []string{}}
+	record := PluginConfig{Name: name, DeploymentID: uuid.NewString(), DeploymentMode: "loose", Files: []string{}}
 	if meta.Type == "nut" {
 		record.DeploymentMode = "vpk"
 		record.VPKFile = "addons/manager_nut_" + meta.ID + ".vpk"

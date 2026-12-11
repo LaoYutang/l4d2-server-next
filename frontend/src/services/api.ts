@@ -256,6 +256,49 @@ export interface Plugin {
   has_config: boolean;
 }
 
+export interface PluginConfigBackupItem {
+  file_name: string;
+  name: string;
+  value: string;
+}
+
+export interface PluginConfigBackupCandidate extends PluginConfigBackupItem {
+  baseline_value: string | null;
+  changed: boolean;
+  description?: string;
+}
+
+export interface PluginConfigBackupTargetRef {
+  plugin_name: string;
+  deployment_id: string;
+}
+
+export interface PluginConfigBackupSummary {
+  id: string;
+  plugin_name: string;
+  note?: string;
+  created_at: number;
+  item_count: number;
+}
+
+export interface PluginConfigBackupDetail extends PluginConfigBackupSummary {
+  items: PluginConfigBackupItem[];
+}
+
+export interface PluginConfigBackupPreviewItem extends PluginConfigBackupItem {
+  current_value: string | null;
+  status: 'ready' | 'same' | 'missing' | 'incompatible';
+  reason?: string;
+}
+
+export interface PluginConfigBackupPreview {
+  id: string;
+  plugin_name: string;
+  target: PluginConfigBackupTargetRef;
+  preview_token: string;
+  items: PluginConfigBackupPreviewItem[];
+}
+
 export interface TextConfigFile {
   path: string;
   size: number;
@@ -1100,6 +1143,71 @@ class ApiService {
     });
     if (!response.ok) throw new Error(await response.text());
     return response.json();
+  }
+
+  async execPluginConfig(pluginName: string, configName: string): Promise<{ output: string }> {
+    const response = await this.postJson('/plugins/config/exec', {
+      plugin_name: pluginName,
+      config_name: configName,
+    });
+    if (!response.ok) throw new Error(await this.readErrorMessage(response));
+    return response.json();
+  }
+
+  private async pluginConfigBackupRequest<T>(action: string, payload: object): Promise<T> {
+    const response = await this.postJson(`/plugins/config-backups/${action}`, payload);
+    if (!response.ok) {
+      throw new ApiRequestError(response.status, '', await this.readErrorMessage(response));
+    }
+    return response.json();
+  }
+
+  getPluginConfigBackupCandidates(pluginName: string) {
+    return this.pluginConfigBackupRequest<PluginConfigBackupCandidate[]>('candidates', {
+      plugin_name: pluginName,
+    });
+  }
+
+  listPluginConfigBackups() {
+    return this.pluginConfigBackupRequest<PluginConfigBackupSummary[]>('list', {});
+  }
+
+  createPluginConfigBackup(request: {
+    plugin_name: string;
+    note?: string;
+    items: Pick<PluginConfigBackupItem, 'file_name' | 'name'>[];
+  }) {
+    return this.pluginConfigBackupRequest<PluginConfigBackupSummary>('create', request);
+  }
+
+  getPluginConfigBackup(id: string) {
+    return this.pluginConfigBackupRequest<PluginConfigBackupDetail>('detail', { id });
+  }
+
+  listPluginConfigBackupTargets(id: string) {
+    return this.pluginConfigBackupRequest<PluginConfigBackupTargetRef[]>('targets', { id });
+  }
+
+  previewPluginConfigBackup(id: string, { plugin_name, deployment_id }: PluginConfigBackupTargetRef) {
+    return this.pluginConfigBackupRequest<PluginConfigBackupPreview>('preview', {
+      id,
+      target: { plugin_name, deployment_id },
+    });
+  }
+
+  applyPluginConfigBackup(id: string, { plugin_name, deployment_id }: PluginConfigBackupTargetRef, previewToken: string) {
+    return this.pluginConfigBackupRequest<{ applied: number }>('apply', {
+      id,
+      target: { plugin_name, deployment_id },
+      preview_token: previewToken,
+    });
+  }
+
+  async deletePluginConfigBackup(id: string) {
+    const response = await this.postJson('/plugins/config-backups/delete', { id });
+    if (!response.ok) {
+      throw new ApiRequestError(response.status, '', await this.readErrorMessage(response));
+    }
   }
 
   async listPluginTextConfigs(name: string): Promise<TextConfigFile[]> {

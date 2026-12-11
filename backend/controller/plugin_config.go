@@ -1,7 +1,9 @@
 package controller
 
 import (
+	"errors"
 	"l4d2-manager-next/logic"
+	"l4d2-manager-next/middlewares"
 	"net/http"
 	"sort"
 	"strconv"
@@ -9,6 +11,45 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+var execPluginConfig = logic.ExecPluginConfig
+
+func ExecPluginConfig(c *gin.Context) {
+	if c.GetString("role") != middlewares.RoleAdmin {
+		FailWithError(c, http.StatusForbidden, "需要管理员权限")
+		return
+	}
+	var req struct {
+		PluginName string `json:"plugin_name" binding:"required"`
+		ConfigName string `json:"config_name" binding:"required"`
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10)
+	if err := c.ShouldBindJSON(&req); err != nil {
+		FailWithError(c, http.StatusBadRequest, "无效的插件配置执行请求")
+		return
+	}
+	defer LogOp(c, "临时执行插件配置 "+strconv.Quote(req.PluginName)+" "+strconv.Quote(req.ConfigName))()
+
+	output, err := execPluginConfig(req.PluginName, req.ConfigName)
+	if err != nil {
+		switch {
+		case errors.Is(err, logic.ErrInvalidPluginConfigExec):
+			FailWithError(c, http.StatusBadRequest, "%v", logic.ErrInvalidPluginConfigExec)
+		case errors.Is(err, logic.ErrPluginConfigExecUnavailable):
+			FailWithError(c, http.StatusNotFound, "%v", logic.ErrPluginConfigExecUnavailable)
+		case errors.Is(err, logic.ErrPluginOperationBusy):
+			FailWithError(c, http.StatusConflict, "%v", logic.ErrPluginOperationBusy)
+		case errors.Is(err, logic.ErrPluginConfigExecRCON):
+			FailWithError(c, http.StatusBadGateway, "%v", logic.ErrPluginConfigExecRCON)
+		case errors.Is(err, logic.ErrPluginConfigExecRefused):
+			FailWithError(c, http.StatusBadGateway, "%v", logic.ErrPluginConfigExecRefused)
+		default:
+			FailWithError(c, http.StatusInternalServerError, "无法验证游戏服务器的插件配置")
+		}
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"output": output})
+}
 
 func GetPluginConfig(c *gin.Context) {
 	pluginName := c.PostForm("name")
