@@ -45,7 +45,7 @@
 - `auth.key`：授权码指纹密钥，迁移时必须与 `auth.db` 一起保留。
 - `manager_config.json`：自助授权、玩家统计、监控历史、地图精简、地图自动清理等设置。
 - `access_control.json`：面板黑白名单和可信代理配置。
-- `backups.yaml` 保存整服备份记录，升级时可从插件库根目录复制旧文件。
+- `backups.yaml` 保存整服备份记录。升级时迁移插件库根目录中的旧文件，校验新文件有效且内容一致后删除旧文件。
 - `.plugin-config-backups.json` 保存单插件配置备份记录，首次创建备份时生成。
 - `map_lifecycle.json`：正式地图的成功导入时间、锁定状态和文件版本信息。
 - `map_lifecycle.initialized`：地图生命周期存储的初始化身份标记，需与状态文件一起保留。
