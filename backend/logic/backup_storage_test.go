@@ -21,7 +21,7 @@ func useTemporaryBackupDataPath(t *testing.T) {
 
 const legacyWholeBackupFixture = "# 包含旧格式的注释\r\nbackups:\r\n  - name: old-whole\r\n    created_at: 1\r\n    plugins: []\r\n"
 
-func TestBackupStorageStartupAndReadersCopyLegacyYAML(t *testing.T) {
+func TestBackupStorageStartupAndReadersMoveLegacyYAML(t *testing.T) {
 	store, _ := setupPluginTestPaths(t)
 	useTemporaryBackupDataPath(t)
 	legacy := filepath.Join(store, BackupFileName)
@@ -36,16 +36,49 @@ func TestBackupStorageStartupAndReadersCopyLegacyYAML(t *testing.T) {
 	if listErr != nil || len(backups) != 1 || backups[0].Name != "old-whole" {
 		t.Fatalf("whole backups: %+v, %v", backups, listErr)
 	}
-	for _, filename := range []string{legacy, getBackupPath()} {
-		if got := string(mustReadPluginFile(t, filename)); got != legacyWholeBackupFixture {
-			t.Errorf("%s changed bytes: %q", filename, got)
-		}
+	if got := string(mustReadPluginFile(t, getBackupPath())); got != legacyWholeBackupFixture {
+		t.Errorf("active backup changed bytes: %q", got)
+	}
+	if _, err := os.Lstat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old file still exists after migration: %v", err)
 	}
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(getBackupPath())
 		if err != nil || info.Mode().Perm() != backupFileMode {
 			t.Errorf("active backup mode: %v, %v", info, err)
 		}
+	}
+}
+
+func TestBackupStorageFinishesCleanupFromIdenticalCopies(t *testing.T) {
+	store, _ := setupPluginTestPaths(t)
+	useTemporaryBackupDataPath(t)
+	legacy := filepath.Join(store, BackupFileName)
+	active := getBackupPath()
+	writeTestFile(t, legacy, legacyWholeBackupFixture)
+	writeTestFile(t, active, legacyWholeBackupFixture)
+	if err := MigrateWholeBackupStorage(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("redundant legacy file still exists: %v", err)
+	}
+	if got := string(mustReadPluginFile(t, active)); got != legacyWholeBackupFixture {
+		t.Fatalf("active file was changed: %q", got)
+	}
+}
+
+func TestBackupStorageNeverRemovesActiveFileWhenDirectoriesMatch(t *testing.T) {
+	store, _ := setupPluginTestPaths(t)
+	useTemporaryBackupDataPath(t)
+	consts.ManagerDataPath = store
+	active := getBackupPath()
+	writeTestFile(t, active, legacyWholeBackupFixture)
+	if err := MigrateWholeBackupStorage(); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(mustReadPluginFile(t, active)); got != legacyWholeBackupFixture {
+		t.Fatalf("active file was changed: %q", got)
 	}
 }
 
@@ -109,8 +142,12 @@ func TestBackupStorageDoesNotOverwriteInvalidSourceOrDestination(t *testing.T) {
 	if got := string(mustReadPluginFile(t, active)); got != legacyWholeBackupFixture {
 		t.Fatalf("retry did not copy the valid legacy bytes: %q", got)
 	}
+	if _, err := os.Lstat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lazy migration did not clean up the old file: %v", err)
+	}
 
 	writeTestFile(t, active, invalid)
+	writeTestFile(t, legacy, invalid)
 	if err := MigrateWholeBackupStorage(); err == nil || !strings.Contains(err.Error(), BackupFileName) {
 		t.Fatalf("invalid active storage: %v", err)
 	}
@@ -120,8 +157,8 @@ func TestBackupStorageDoesNotOverwriteInvalidSourceOrDestination(t *testing.T) {
 	if got := string(mustReadPluginFile(t, active)); got != invalid {
 		t.Fatalf("invalid destination was replaced: %q", got)
 	}
-	if got := string(mustReadPluginFile(t, legacy)); got != legacyWholeBackupFixture {
-		t.Fatalf("valid legacy was altered: %q", got)
+	if got := string(mustReadPluginFile(t, legacy)); got != invalid {
+		t.Fatalf("identical invalid legacy file was removed or altered: %q", got)
 	}
 }
 
@@ -133,6 +170,11 @@ func TestBackupStorageDeletingLastRecordDoesNotRestoreLegacy(t *testing.T) {
 	if err := DeleteBackup("old-whole"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := os.Lstat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy file still exists after migration: %v", err)
+	}
+	// Simulate restoring a stale copy into the old path after migration.
+	writeTestFile(t, legacy, legacyWholeBackupFixture)
 	if err := MigrateWholeBackupStorage(); err != nil {
 		t.Fatal(err)
 	}
