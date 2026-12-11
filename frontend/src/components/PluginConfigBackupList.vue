@@ -1,7 +1,6 @@
 <script setup lang="ts">
   import { computed, ref } from 'vue';
   import { message } from 'ant-design-vue';
-  import { ReloadOutlined } from '@ant-design/icons-vue';
   import {
     api,
     type PluginConfigBackupDetail,
@@ -135,17 +134,12 @@
     }
   };
 
+  defineExpose({ loadBackups, loading });
   void loadBackups();
 </script>
 
 <template>
   <div class="space-y-3">
-    <div class="flex justify-end">
-      <a-button :loading="loading" @click="loadBackups">
-        <template #icon><ReloadOutlined /></template>
-        刷新
-      </a-button>
-    </div>
     <a-alert v-if="errorMessage" type="error" show-icon :message="`读取备份列表失败：${errorMessage}`" />
     <a-table
       v-else

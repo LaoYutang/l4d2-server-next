@@ -29,6 +29,7 @@ function setupComponent(file, exposed, props, api) {
     exports: {},
     defineProps: () => props,
     defineEmits: () => (...args) => events.push(args),
+    defineExpose: () => {},
     require(id) {
       if (id === '../services/api') return { api, ApiRequestError };
       if (id === '../stores/auth') return { useAuthStore: () => ({ isAdmin: true }) };
