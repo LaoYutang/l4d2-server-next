@@ -7,7 +7,6 @@
     onErrorCaptured,
     reactive,
     watch,
-    nextTick,
   } from 'vue';
   import {
     message,
@@ -72,16 +71,11 @@
 
   onUnmounted(() => {
     window.removeEventListener('resize', handleResize);
-    storeResizeObserver?.disconnect();
     stopStoreDownloadPolling();
     stopPluginExportPolling();
     pluginViewUnmounted = true;
     exportDownloadController?.abort();
     exportDownloadController = null;
-  });
-
-  const drawerWidth = computed(() => {
-    return isMobile.value ? '100%' : 800;
   });
 
   interface StorePlugin {
@@ -137,20 +131,6 @@
     if (repo) localStorage.setItem('l4d2_manager_plugin_repo', repo);
     else localStorage.removeItem('l4d2_manager_plugin_repo');
   });
-
-  // Store drawer layout
-  const searchSectionRef = ref<HTMLElement | null>(null);
-  const storeContainerRef = ref<HTMLElement | null>(null);
-  const tableScrollY = ref(400);
-  let storeResizeObserver: ResizeObserver | null = null;
-
-  const computeStoreTableScrollY = () => {
-    if (!searchSectionRef.value || !storeContainerRef.value) return;
-    const containerHeight = storeContainerRef.value.clientHeight;
-    // searchSection offsetHeight + mb-4 (16px) + table thead (~39px) + pagination with margin (~48px)
-    const overhead = searchSectionRef.value.offsetHeight + 16 + 39 + 48;
-    tableScrollY.value = Math.max(150, containerHeight - overhead);
-  };
 
   // 表格浮层挂到 body，避免被固定列遮挡或滚动容器裁切。
   const getBody = () => document.body;
@@ -983,19 +963,8 @@
     if (val) {
       fetchStorePlugins();
       startStoreDownloadPolling();
-      nextTick(() => {
-        computeStoreTableScrollY();
-        if (storeContainerRef.value && !storeResizeObserver) {
-          storeResizeObserver = new ResizeObserver(computeStoreTableScrollY);
-          storeResizeObserver.observe(storeContainerRef.value);
-        }
-      });
-    } else {
-      storeResizeObserver?.disconnect();
-      storeResizeObserver = null;
-      if (!hasActiveStoreDownloads()) {
-        stopStoreDownloadPolling();
-      }
+    } else if (!hasActiveStoreDownloads()) {
+      stopStoreDownloadPolling();
     }
   });
 
@@ -1162,7 +1131,7 @@
         title: '插件名称',
         dataIndex: 'name',
         key: 'name',
-        ...(isMobile.value ? {} : { ellipsis: true }),
+        ellipsis: true,
       },
       {
         title: '大小',
@@ -1173,8 +1142,7 @@
       {
         title: '操作',
         key: 'actions',
-        width: 250,
-        fixed: 'right' as const,
+        width: 'clamp(176px, 35vw, 250px)',
       },
     ];
     return isMobile.value ? cols.filter((c) => c.key !== 'size') : cols;
@@ -1851,12 +1819,12 @@
     <a-drawer
       v-model:open="storeVisible"
       placement="right"
-      :width="drawerWidth"
+      width="min(800px, 100vw)"
       :bodyStyle="{ overflow: 'hidden', display: 'flex', flexDirection: 'column', padding: '24px' }"
     >
       <template #title>插件商店</template>
-      <div ref="storeContainerRef" class="flex flex-col flex-1 min-h-0">
-        <div ref="searchSectionRef" class="mb-4 space-y-4 flex-shrink-0">
+      <div class="flex flex-col flex-1 min-h-0">
+        <div class="mb-4 space-y-4 flex-shrink-0">
           <div class="flex flex-col sm:flex-row sm:items-center gap-2">
             <span class="whitespace-nowrap font-medium text-gray-700 dark:text-gray-300">自定义仓库:</span>
             <a-select
@@ -1943,11 +1911,13 @@
         </div>
 
         <a-table
+          class="plugin-store-table"
+          table-layout="fixed"
           :columns="storeColumns"
           :data-source="filteredStorePlugins"
           :loading="storeLoading"
           row-key="name"
-          :scroll="{ x: isMobile ? 'max-content' : undefined, y: tableScrollY }"
+          :scroll="{ scrollToFirstRowOnChange: true }"
           :pagination="storePagination"
           @change="handleStoreTableChange"
           size="middle"
@@ -1955,7 +1925,7 @@
         >
           <template #bodyCell="{ column, record }">
             <template v-if="column.key === 'name'">
-              <a-tooltip v-if="!isMobile" placement="topLeft" :getPopupContainer="getBody">
+              <a-tooltip placement="topLeft" :getPopupContainer="getBody">
                 <template #title>
                   <div style="word-break: break-all; white-space: normal; max-width: 280px">
                     {{ record.name }}
@@ -1963,7 +1933,6 @@
                 </template>
                 <div class="truncate">{{ record.name }}</div>
               </a-tooltip>
-              <span v-else>{{ record.name }}</span>
             </template>
 
             <template v-else-if="column.key === 'size'">
@@ -1971,7 +1940,7 @@
             </template>
 
             <template v-else-if="column.key === 'actions'">
-              <div class="flex items-center gap-1">
+              <div class="flex flex-wrap items-center gap-1">
                 <a-button
                   type="default"
                   size="small"
@@ -2049,6 +2018,31 @@
 </template>
 
 <style scoped>
+  /* 商店表头和表体共用同一张表，避免分表时滚动条占宽不一致。 */
+  .plugin-store-table,
+  .plugin-store-table :deep(.ant-spin-nested-loading),
+  .plugin-store-table :deep(.ant-spin-container),
+  .plugin-store-table :deep(.ant-table),
+  .plugin-store-table :deep(.ant-table-container) {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .plugin-store-table :deep(.ant-table-content) {
+    overflow-y: auto;
+  }
+
+  .plugin-store-table :deep(.ant-table-thead > tr > th) {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+  }
+
+  .plugin-store-table :deep(.ant-pagination) {
+    flex-shrink: 0;
+  }
+
   /* 修复 Popconfirm 按钮在 flex 容器中换行的问题 */
   :deep(.ant-popconfirm-buttons) {
     display: flex;
