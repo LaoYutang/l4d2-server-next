@@ -10,7 +10,6 @@ const props = defineProps<{
   pluginName: string;
   isStorePlugin: boolean;
   proxyUrl?: string;
-  githubToken?: string;
   repo?: string;
 }>();
 
@@ -23,7 +22,9 @@ const content = ref('');
 const fileName = ref('');
 const error = ref('');
 
+let readmeRequest = 0;
 const fetchReadme = async () => {
+  const request = ++readmeRequest;
   if (!props.pluginName) return;
   loading.value = true;
   error.value = '';
@@ -34,19 +35,20 @@ const fetchReadme = async () => {
       props.pluginName,
       props.isStorePlugin,
       props.proxyUrl || '',
-      props.githubToken || '',
       props.repo || ''
     );
+    if (request !== readmeRequest) return;
     if (data.content) {
       content.value = data.content;
       fileName.value = data.file_name;
     } else {
       error.value = '此插件无说明文件';
     }
-  } catch (e: any) {
-    error.value = '此插件无说明文件';
+  } catch (e: unknown) {
+    if (request !== readmeRequest) return;
+    error.value = e instanceof Error ? e.message : '说明文件加载失败';
   } finally {
-    loading.value = false;
+    if (request === readmeRequest) loading.value = false;
   }
 };
 
@@ -112,9 +114,8 @@ const renderedHtml = computed(() => {
 watch(
   () => props.open,
   (newVal) => {
-    if (newVal) {
-      fetchReadme();
-    }
+    if (newVal) fetchReadme();
+    else ++readmeRequest;
   }
 );
 

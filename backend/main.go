@@ -42,7 +42,7 @@ func main() {
 	go controller.StartChunkUploadCleaner()
 
 	// Clean leftover plugin download temp directories from previous runs
-	go logic.CleanDownloadTemp()
+	logic.CleanDownloadTemp()
 	go logic.CleanPluginExportTemp()
 	go logic.CleanVPKTrimTemp()
 	go logic.CleanVPKScriptEditTemp()

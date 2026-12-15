@@ -1240,11 +1240,10 @@ class ApiService {
     return response.json();
   }
 
-  async getStorePlugins(forceRefresh: boolean = false, proxyUrl: string = '', githubToken: string = '', repo: string = '') {
+  async getStorePlugins(forceRefresh: boolean = false, proxyUrl: string = '', repo: string = '') {
     const response = await this.postJson('/plugins/store/list', {
       force_refresh: forceRefresh,
       proxy_url: proxyUrl,
-      github_token: githubToken,
       repo,
     });
     if (!response.ok) throw new Error(await response.text());
@@ -1252,11 +1251,10 @@ class ApiService {
     return data || [];
   }
 
-  async downloadStorePlugin(name: string, proxyUrl: string, githubToken: string = '', repo: string = '') {
+  async downloadStorePlugin(name: string, proxyUrl: string, repo: string = '') {
     const response = await this.postJson('/plugins/store/download', {
       name,
       proxy_url: proxyUrl,
-      github_token: githubToken,
       repo,
     });
     if (!response.ok) throw new Error(await response.text());
@@ -1276,12 +1274,11 @@ class ApiService {
     return response.json();
   }
 
-  async getPluginReadme(name: string, fromStore: boolean = false, proxyUrl: string = '', githubToken: string = '', repo: string = '') {
+  async getPluginReadme(name: string, fromStore: boolean = false, proxyUrl: string = '', repo: string = '') {
     const response = await this.postJson('/plugins/readme', {
       name,
       from_store: fromStore,
       proxy_url: proxyUrl,
-      github_token: githubToken,
       repo,
     });
     if (!response.ok) throw new Error(await response.text());
