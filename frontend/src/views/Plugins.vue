@@ -26,7 +26,6 @@
     Tag as ATag,
     Modal as AModal,
     Progress as AProgress,
-    InputPassword as AInputPassword,
     Dropdown as ADropdown,
     Menu as AMenu,
     MenuItem as AMenuItem,
@@ -42,7 +41,6 @@
     AppstoreAddOutlined,
     DownloadOutlined,
     CheckCircleOutlined,
-    LinkOutlined,
     FileTextOutlined,
     DownOutlined,
   } from '@ant-design/icons-vue';
@@ -70,16 +68,6 @@
   onMounted(() => {
     fetchPlugins();
     window.addEventListener('resize', handleResize);
-    // Load saved GitHub token
-    const savedToken = localStorage.getItem('l4d2_manager_github_token');
-    if (savedToken) {
-      githubToken.value = savedToken;
-    }
-    // Load saved custom repo
-    const savedRepo = localStorage.getItem('l4d2_manager_plugin_repo');
-    if (customRepo.value.length === 0 && savedRepo) {
-      customRepo.value = [savedRepo];
-    }
   });
 
   onUnmounted(() => {
@@ -98,7 +86,6 @@
 
   interface StorePlugin {
     name: string;
-    file_count: number;
     size: number;
     installed: boolean;
   }
@@ -139,28 +126,16 @@
   const storeInstallFilter = ref<'all' | 'installed' | 'not-installed'>('all');
   let storeDownloadRefreshInterval: number | null = null;
 
-  // GitHub Token variables
-  const githubToken = ref('');
-  const tokenModalVisible = ref(false);
-
-  // Custom repo variables
-  const repoOptions = [{ label: '官方仓库', value: 'LaoYutang/l4d2-plugins-store' }];
+  const defaultStoreRepo = 'LaoYutang/l4d2-plugins-store';
+  const repoOptions = [{ label: '官方仓库', value: defaultStoreRepo }];
   const savedRepo = localStorage.getItem('l4d2_manager_plugin_repo');
   const customRepo = ref<string[]>(savedRepo ? [savedRepo] : []);
 
-  watch(customRepo, (newVal) => {
-    let valToSave = '';
-    if (newVal && newVal.length > 0) {
-      if (newVal.length > 1) {
-        newVal.shift();
-      }
-      valToSave = newVal[0] || '';
-    }
-    if (valToSave) {
-      localStorage.setItem('l4d2_manager_plugin_repo', valToSave);
-    } else {
-      localStorage.removeItem('l4d2_manager_plugin_repo');
-    }
+  watch(customRepo, (values) => {
+    const repo = values[values.length - 1]?.trim() || '';
+    if (values.length > 1 || (values[0] || '') !== repo) customRepo.value = repo ? [repo] : [];
+    if (repo) localStorage.setItem('l4d2_manager_plugin_repo', repo);
+    else localStorage.removeItem('l4d2_manager_plugin_repo');
   });
 
   // Store drawer layout
@@ -182,38 +157,67 @@
 
   const getModalContainer = () => document.body;
 
+  const officialProxy = 'https://gh-proxy.laoyutang.cn/';
+  const hongKongProxy = 'https://hk.gh-proxy.org/';
+  const directChoice = 'direct';
   const proxyOptions = [
-    { label: 'laoyutang.cn(仅官方插件库可用)', value: 'https://gh-proxy.laoyutang.cn/' },
+    { label: '官方镜像 laoyutang.cn（仅官方仓库）', value: officialProxy },
+    { label: 'GitHub 直连', value: directChoice },
     { label: 'gh.dpik.top', value: 'https://gh.dpik.top/' },
     { label: 'gh-proxy.com', value: 'https://gh-proxy.com/' },
-    { label: 'hk.gh-proxy.com', value: 'https://hk.gh-proxy.com/' },
-    { label: 'gh.llkk.cc', value: 'https://gh.llkk.cc/' },
+    { label: 'hk.gh-proxy.org', value: hongKongProxy },
     { label: 'ghfast.top', value: 'https://ghfast.top/' },
   ];
 
-  const savedProxy = localStorage.getItem('l4d2_manager_plugin_proxy');
-  const selectedProxy = ref<string[]>(savedProxy ? [savedProxy] : []);
-
-  watch(selectedProxy, (newVal) => {
-    let valToSave = '';
-    if (newVal && newVal.length > 0) {
-      // Keep only the last selected item to act as single select
-      if (newVal.length > 1) {
-        newVal.shift();
-      }
-
-      valToSave = newVal[0] || '';
-      // Auto prepend https:// if it's a custom input and doesn't have protocol
-      if (valToSave && !valToSave.startsWith('http://') && !valToSave.startsWith('https://')) {
-        valToSave = 'https://' + valToSave;
-        // Update the UI immediately to reflect the fixed URL
-        selectedProxy.value = [valToSave];
-      }
-    } else {
-      // Explicitly clear proxy
-      valToSave = '';
+  const normalizeStoreProxy = (value: string) => {
+    const input = value.trim();
+    if (!input) return '';
+    const url = /^https?:\/\//i.test(input) ? input : 'https://' + input;
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname.toLowerCase().replace(/\.$/, '') === 'gh.llkk.cc') return '';
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return '';
+      return url;
+    } catch {
+      return '';
     }
-    localStorage.setItem('l4d2_manager_plugin_proxy', valToSave);
+  };
+
+  const proxyStorageKey = 'l4d2_manager_plugin_proxy';
+  const loadProxyPreference = () => {
+    const saved = localStorage.getItem(proxyStorageKey);
+    if (saved === null) return null;
+    // Older clients persisted an empty string for a deliberate direct connection.
+    if (saved === '' || saved === directChoice) return directChoice;
+    const proxy = /^https:\/\/hk\.gh-proxy\.com\/?$/i.test(saved.trim())
+      ? hongKongProxy
+      : normalizeStoreProxy(saved);
+    if (!proxy) {
+      localStorage.removeItem(proxyStorageKey);
+      return null;
+    }
+    if (proxy !== saved) localStorage.setItem(proxyStorageKey, proxy);
+    return proxy;
+  };
+
+  const proxyPreference = ref<string | null>(loadProxyPreference());
+  const selectedProxy = computed<string[]>({
+    get: () => proxyPreference.value === null ? [] : [proxyPreference.value],
+    set: (values) => {
+      const raw = values[values.length - 1];
+      if (!raw) {
+        proxyPreference.value = null;
+        localStorage.removeItem(proxyStorageKey);
+        return;
+      }
+      const choice = raw === directChoice ? directChoice : normalizeStoreProxy(raw);
+      if (!choice) {
+        message.error('无效的 HTTPS 加速源');
+        return;
+      }
+      proxyPreference.value = choice;
+      localStorage.setItem(proxyStorageKey, choice);
+    },
   });
 
   const configModalVisible = ref(false);
@@ -246,10 +250,6 @@
 
   const getPopupContainer = (trigger: HTMLElement) => {
     return footerContainerRef.value || trigger || document.body;
-  };
-
-  const getRepoTooltipContainer = () => {
-    return storeContainerRef.value || document.body;
   };
 
   const openPresetModal = async () => {
@@ -753,64 +753,59 @@
     sourceFilter.value = [];
   };
 
-  const openStore = async () => {
+  const openStore = () => {
     storeVisible.value = true;
+  };
 
-    // Refresh proxy value from localStorage when opening just in case it was empty
-    // But don't overwrite if user already has something
-    const saved = localStorage.getItem('l4d2_manager_plugin_proxy');
-    if (selectedProxy.value.length === 0 && saved) {
-      selectedProxy.value = [saved];
-    } else if (selectedProxy.value.length === 0 && (saved === '' || saved === null)) {
-      // Default behavior if nothing saved or explicitly empty (direct)
-      selectedProxy.value = [];
+  const normalizeStoreRepo = (repo = '') =>
+    !repo || repo.toLowerCase() === defaultStoreRepo.toLowerCase() ? defaultStoreRepo : repo;
+
+  const getCurrentStoreRepo = () => normalizeStoreRepo(customRepo.value[customRepo.value.length - 1]?.trim());
+  const isOfficialRepo = computed(() => getCurrentStoreRepo() === defaultStoreRepo);
+  const getCurrentStoreProxy = () => {
+    const choice = proxyPreference.value;
+    if (choice === null) return isOfficialRepo.value ? officialProxy : '';
+    return choice === directChoice ? '' : choice;
+  };
+  const incompatibleProxy = computed(() => {
+    const proxy = getCurrentStoreProxy();
+    return !isOfficialRepo.value && !!proxy &&
+      new URL(proxy).hostname.toLowerCase().replace(/\.$/, '') === 'gh-proxy.laoyutang.cn';
+  });
+
+  let storeListRequest = 0;
+  const fetchStorePlugins = async (forceRefresh = false) => {
+    const request = ++storeListRequest;
+    const repo = getCurrentStoreRepo();
+    const proxy = getCurrentStoreProxy();
+    if (incompatibleProxy.value) {
+      storeLoading.value = false;
+      return;
     }
-
-    if (storePlugins.value.length === 0) {
-      fetchStorePlugins(false);
-    }
-  };
-
-  const openTokenModal = () => {
-    tokenModalVisible.value = true;
-  };
-
-  const saveToken = () => {
-    localStorage.setItem('l4d2_manager_github_token', githubToken.value);
-    tokenModalVisible.value = false;
-    message.success('Token 已保存');
-  };
-
-  const clearToken = () => {
-    githubToken.value = '';
-    localStorage.removeItem('l4d2_manager_github_token');
-    tokenModalVisible.value = false;
-    message.success('Token 已清除');
-  };
-
-  const fetchStorePlugins = async (forceRefresh: boolean = true) => {
     storeLoading.value = true;
     try {
-      const proxy = selectedProxy.value.length > 0 ? selectedProxy.value[0] || '' : '';
-      const repo = customRepo.value.length > 0 ? customRepo.value[0] || '' : '';
-      storePlugins.value = await api.getStorePlugins(forceRefresh, proxy, githubToken.value, repo);
-      loadStoreDownloadStatus();
+      const list = await api.getStorePlugins(forceRefresh, proxy, repo);
+      if (request !== storeListRequest || pluginViewUnmounted) return;
+      storePlugins.value = list;
     } catch (error: any) {
-      message.error('获取商店列表失败: ' + error.message);
+      if (request === storeListRequest && !pluginViewUnmounted) {
+        message.error('获取商店列表失败: ' + error.message);
+      }
     } finally {
-      storeLoading.value = false;
+      if (request === storeListRequest) storeLoading.value = false;
     }
   };
 
-  const defaultStoreRepo = 'LaoYutang/l4d2-plugins-store';
-
-  const getCurrentStoreRepo = () => {
-    return customRepo.value.length > 0 ? customRepo.value[0] || '' : '';
-  };
-
-  const normalizeStoreRepo = (repo: string = '') => {
-    return repo || defaultStoreRepo;
-  };
+  watch([getCurrentStoreRepo, getCurrentStoreProxy], () => {
+    ++storeListRequest;
+    storePlugins.value = [];
+    storePagination.current = 1;
+    if (currentDetailIsStore.value) detailModalVisible.value = false;
+    if (storeVisible.value) {
+      fetchStorePlugins();
+      startStoreDownloadPolling();
+    }
+  });
 
   const getDownloadProgressKey = (name: string, repo: string = getCurrentStoreRepo()) => {
     return `${normalizeStoreRepo(repo)}\n${name}`;
@@ -828,11 +823,17 @@
     return isActiveDownloadStatus(getPluginDownloadProgress(plugin)?.status);
   };
 
+  const getStoreDownloadBytes = (plugin: StorePlugin) => {
+    const progress = getPluginDownloadProgress(plugin);
+    return progress ? `${progress.downloaded} / ${progress.total} B` : '';
+  };
+
   const getStoreDownloadLabel = (plugin: StorePlugin) => {
     const progress = getPluginDownloadProgress(plugin);
     if (!progress) return '下载';
-    const total = progress.total || plugin.file_count || 0;
-    return `${progress.downloaded}/${total}`;
+    if (progress.status === 'pending') return '等待下载';
+    if (progress.message && progress.message !== '下载中') return progress.message;
+    return `${formatBytes(progress.downloaded)} / ${formatBytes(progress.total)}`;
   };
 
   const hasActiveStoreDownloads = () => {
@@ -848,67 +849,62 @@
     }
   };
 
-  let loadingStoreDownloadStatus = false;
-  const loadStoreDownloadStatus = async () => {
-    if (loadingStoreDownloadStatus) return;
-    loadingStoreDownloadStatus = true;
-
-    const repo = getCurrentStoreRepo();
-    const repoKey = normalizeStoreRepo(repo);
-
+  const startingDownloads = new Set<string>();
+  const pollingRepos = new Set<string>();
+  const loadStoreDownloadStatus = async (repo: string) => {
+    if (pollingRepos.has(repo)) return;
+    pollingRepos.add(repo);
+    const before = { ...downloadProgress.value };
     try {
       const tasks = (await api.getStorePluginDownloadStatus(repo)) as StorePluginDownloadProgress[];
-      const nextProgress = { ...downloadProgress.value };
-
-      for (const key of Object.keys(nextProgress)) {
-        if (key.startsWith(`${repoKey}\n`)) {
-          delete nextProgress[key];
-        }
-      }
-
-      let hasActiveInResponse = false;
+      if (pluginViewUnmounted) return;
+      const seen = new Set<string>();
       for (const task of tasks) {
         const key = getDownloadProgressKey(task.name, task.repo);
-        const previous = downloadProgress.value[key];
-
+        seen.add(key);
+        if (startingDownloads.has(key) || before[key] !== downloadProgress.value[key]) continue;
         if (isActiveDownloadStatus(task.status)) {
-          nextProgress[key] = task;
-          hasActiveInResponse = true;
+          downloadProgress.value[key] = task;
           continue;
         }
-
-        if (previous && isActiveDownloadStatus(previous.status)) {
-          if (task.status === 'completed') {
-            const idx = storePlugins.value.findIndex((p) => p.name === task.name);
-            if (idx !== -1) storePlugins.value[idx]!.installed = true;
-            message.success(`插件 ${task.name} 下载成功`);
-            fetchPlugins();
-          } else if (task.status === 'failed') {
-            message.error(`插件 ${task.name} 下载失败: ${task.message || '未知错误'}`);
-          } else if (task.status === 'cancelled') {
-            message.info(`插件 ${task.name} 下载已取消`);
-          }
+        if (!before[key]) continue;
+        delete downloadProgress.value[key];
+        if (task.status === 'completed') {
+          message.success(`插件 ${task.name} 下载成功`);
+          fetchPlugins();
+          if (storeVisible.value) fetchStorePlugins();
+        } else if (task.status === 'failed') {
+          message.error(`插件 ${task.name} 下载失败: ${task.message || '未知错误'}`);
+        } else if (task.status === 'cancelled') {
+          message.info(`插件 ${task.name} 下载已取消`);
         }
       }
-
-      downloadProgress.value = nextProgress;
-
-      if (!hasActiveInResponse && !hasActiveStoreDownloads()) {
-        stopStoreDownloadPolling();
+      for (const [key, task] of Object.entries(before)) {
+        if (task.repo === repo && !seen.has(key) && !startingDownloads.has(key) &&
+            task === downloadProgress.value[key]) delete downloadProgress.value[key];
       }
     } catch (error: any) {
-      if (storeVisible.value) {
+      if (storeVisible.value && repo === getCurrentStoreRepo()) {
         message.error('获取下载进度失败: ' + error.message);
       }
     } finally {
-      loadingStoreDownloadStatus = false;
+      pollingRepos.delete(repo);
+      if (!pollingRepos.size && !hasActiveStoreDownloads()) stopStoreDownloadPolling();
     }
   };
 
+  const pollStoreDownloads = () => {
+    const repos = new Set(Object.values(downloadProgress.value).map((task) => task.repo));
+    if (storeVisible.value) repos.add(getCurrentStoreRepo());
+    repos.forEach((repo) => loadStoreDownloadStatus(repo));
+  };
+
   const startStoreDownloadPolling = () => {
-    if (storeDownloadRefreshInterval) return;
-    loadStoreDownloadStatus();
-    storeDownloadRefreshInterval = window.setInterval(loadStoreDownloadStatus, 1000);
+    if (pluginViewUnmounted) return;
+    if (!storeDownloadRefreshInterval) {
+      storeDownloadRefreshInterval = window.setInterval(pollStoreDownloads, 1000);
+    }
+    pollStoreDownloads();
   };
 
   const filteredStorePlugins = computed(() => {
@@ -926,37 +922,37 @@
   });
 
   const downloadFromStore = async (plugin: StorePlugin) => {
-    if (isStoreDownloadActive(plugin)) return;
+    if (incompatibleProxy.value || isStoreDownloadActive(plugin)) return;
 
     const repo = getCurrentStoreRepo();
-    const repoKey = normalizeStoreRepo(repo);
     const key = getDownloadProgressKey(plugin.name, repo);
+    startingDownloads.add(key);
     downloadProgress.value = {
       ...downloadProgress.value,
       [key]: {
         name: plugin.name,
-        repo: repoKey,
+        repo,
         status: 'pending',
         downloaded: 0,
-        total: plugin.file_count,
+        total: plugin.size,
         message: '等待下载',
       },
     };
 
     try {
-      const proxy = selectedProxy.value.length > 0 ? selectedProxy.value[0] || '' : '';
       const progress = (await api.downloadStorePlugin(
         plugin.name,
-        proxy,
-        githubToken.value,
+        getCurrentStoreProxy(),
         repo
       )) as StorePluginDownloadProgress;
+      startingDownloads.delete(key);
       downloadProgress.value = {
         ...downloadProgress.value,
         [getDownloadProgressKey(progress.name, progress.repo)]: progress,
       };
       startStoreDownloadPolling();
     } catch (error: any) {
+      startingDownloads.delete(key);
       const nextProgress = { ...downloadProgress.value };
       delete nextProgress[key];
       downloadProgress.value = nextProgress;
@@ -970,20 +966,12 @@
   const cancelStoreDownload = async (plugin: StorePlugin) => {
     const progress = getPluginDownloadProgress(plugin);
     const repo = progress?.repo || getCurrentStoreRepo();
-    const key = getDownloadProgressKey(plugin.name, repo);
-
+    if (startingDownloads.has(getDownloadProgressKey(plugin.name, repo))) return;
     try {
       await api.cancelStorePluginDownload(plugin.name, repo);
-      const nextProgress = { ...downloadProgress.value };
-      delete nextProgress[key];
-      downloadProgress.value = nextProgress;
-      message.success(`已取消 ${plugin.name} 下载`);
+      startStoreDownloadPolling();
     } catch (error: any) {
       message.error('取消下载失败: ' + error.message);
-    } finally {
-      if (!hasActiveStoreDownloads()) {
-        stopStoreDownloadPolling();
-      }
     }
   };
 
@@ -993,6 +981,7 @@
 
   watch(storeVisible, (val) => {
     if (val) {
+      fetchStorePlugins();
       startStoreDownloadPolling();
       nextTick(() => {
         computeStoreTableScrollY();
@@ -1184,7 +1173,7 @@
       {
         title: '操作',
         key: 'actions',
-        width: 200,
+        width: 250,
         fixed: 'right' as const,
       },
     ];
@@ -1865,39 +1854,11 @@
       :width="drawerWidth"
       :bodyStyle="{ overflow: 'hidden', display: 'flex', flexDirection: 'column', padding: '24px' }"
     >
-      <template #title>
-        <div class="flex items-center justify-between">
-          <span>插件商店</span>
-          <a-button
-            type="default"
-            size="small"
-            @click="openTokenModal"
-            class="!flex !items-center !p-1"
-          >
-            <SettingOutlined />
-            Github Token
-          </a-button>
-        </div>
-      </template>
+      <template #title>插件商店</template>
       <div ref="storeContainerRef" class="flex flex-col flex-1 min-h-0">
         <div ref="searchSectionRef" class="mb-4 space-y-4 flex-shrink-0">
           <div class="flex flex-col sm:flex-row sm:items-center gap-2">
-            <span
-              class="whitespace-nowrap font-medium text-gray-700 dark:text-gray-300 flex items-center gap-1"
-              >自定义仓库:
-              <a-tooltip placement="topLeft" :getPopupContainer="getRepoTooltipContainer">
-                <template #title>
-                  <div style="max-width: 280px; word-break: break-all; white-space: normal">
-                    仓库必须为公开仓库，且根目录下需包含 plugins/
-                    文件夹（每个插件一个子目录），分支固定为 master。
-                  </div>
-                </template>
-                <span
-                  class="text-gray-400 cursor-help hover:text-gray-500 dark:hover:text-gray-300 text-xs"
-                  >(?)</span
-                >
-              </a-tooltip>
-            </span>
+            <span class="whitespace-nowrap font-medium text-gray-700 dark:text-gray-300">自定义仓库:</span>
             <a-select
               v-model:value="customRepo"
               class="w-full sm:flex-1"
@@ -1922,9 +1883,15 @@
               :max-tag-count="1"
               show-search
               allow-clear
-              placeholder="默认直连 (不使用加速)"
+              :placeholder="isOfficialRepo ? '默认使用官方镜像 laoyutang.cn' : '默认使用 GitHub 直连'"
             />
           </div>
+          <a-alert
+            v-if="incompatibleProxy"
+            type="warning"
+            show-icon
+            message="官方镜像仅支持官方仓库。请为自定义仓库选择 GitHub 直连或其他加速源。"
+          />
 
           <div class="flex flex-col sm:flex-row gap-2">
             <a-input
@@ -1940,6 +1907,7 @@
             <a-button
               @click="fetchStorePlugins(true)"
               :loading="storeLoading"
+              :disabled="incompatibleProxy"
               class="w-full sm:w-auto !flex !items-center !justify-center"
             >
               <template #icon><SyncOutlined /></template>
@@ -1999,7 +1967,7 @@
             </template>
 
             <template v-else-if="column.key === 'size'">
-              {{ formatSize(record.size) }}
+              <span :title="record.size + ' B'">{{ formatSize(record.size) }}</span>
             </template>
 
             <template v-else-if="column.key === 'actions'">
@@ -2036,7 +2004,9 @@
                     class="!flex !items-center !justify-center min-w-[64px]"
                   >
                     <template #icon><SyncOutlined /></template>
-                    {{ getStoreDownloadLabel(record as StorePlugin) }}
+                    <span :title="getStoreDownloadBytes(record as StorePlugin)">
+                      {{ getStoreDownloadLabel(record as StorePlugin) }}
+                    </span>
                   </a-button>
                 </a-popconfirm>
                 <a-button
@@ -2056,42 +2026,6 @@
       </div>
     </a-drawer>
 
-    <a-modal
-      v-model:open="tokenModalVisible"
-      title="GitHub Token 设置"
-      :getContainer="getModalContainer"
-      :zIndex="2000"
-      :width="400"
-      @cancel="tokenModalVisible = false"
-    >
-      <div>
-        <a-alert message="设置 GitHub Token 可以提高 API 请求频率限制" type="info" show-icon />
-        <a-input-password
-          v-model:value="githubToken"
-          placeholder="输入 GitHub Token (可选)"
-          :visibilityToggle="true"
-          class="w-full mt-4"
-        />
-        <a
-          href="https://github.com/settings/tokens/new?description=L4D2%20Plugin%20Store&scopes=public_repo"
-          target="_blank"
-          class="inline-flex items-center mt-3 text-blue-500 hover:text-blue-600 dark:text-blue-400 dark:hover:text-blue-300"
-        >
-          <LinkOutlined class="!mr-1" />
-          创建 GitHub Token
-        </a>
-      </div>
-      <template #footer>
-        <div class="flex justify-between">
-          <a-button @click="clearToken" danger>清除</a-button>
-          <div class="flex gap-2">
-            <a-button @click="tokenModalVisible = false">取消</a-button>
-            <a-button type="primary" @click="saveToken">保存</a-button>
-          </div>
-        </div>
-      </template>
-    </a-modal>
-
     <PluginConfigModal
       v-model:open="configModalVisible"
       :plugin-name="currentConfigPlugin"
@@ -2108,9 +2042,8 @@
       v-model:open="detailModalVisible"
       :plugin-name="currentDetailPlugin"
       :is-store-plugin="currentDetailIsStore"
-      :proxy-url="selectedProxy[0] || ''"
-      :github-token="githubToken"
-      :repo="customRepo[0] || ''"
+      :proxy-url="currentDetailIsStore ? getCurrentStoreProxy() : ''"
+      :repo="currentDetailIsStore ? getCurrentStoreRepo() : ''"
     />
   </div>
 </template>
