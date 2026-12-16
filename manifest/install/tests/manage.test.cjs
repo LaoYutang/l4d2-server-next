@@ -11,7 +11,8 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'manage.sh'), 'utf8').
 const bash = process.env.BASH_TEST_EXECUTABLE || 'bash';
 const tempRoot = process.env.L4D2_TEST_TMPDIR || os.tmpdir();
 const quote = value => "'" + value.replace(/'/g, "'\\''") + "'";
-const shellPath = value => value.replace(/\\/g, '/');
+const shellPath = value => value.replace(/\\/g, '/')
+  .replace(/^([A-Za-z]):\//, (_, drive) => '/' + drive.toLowerCase() + '/');
 const prefix = '9\nn\nTEST_PASSWORD\nTEST_PASSWORD\n\n\n\n';
 const legacyKey = 'SYNTHETIC_LEGACY_TEST_KEY';
 const mocks = String.raw`
@@ -31,7 +32,14 @@ tr() {
     fi
 }
 mkdir() {
-    if [[ "$TEST_FAILURE" == init || ( "$TEST_FAILURE" == bind && "$*" == *bind-data* ) ]]; then
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            -p|--|"$BASE_DIR"/*) ;;
+            *) printf 'UNEXPECTED_MKDIR %s\n' "$arg" >&2; exit 97 ;;
+        esac
+    done
+    if [[ "$TEST_FAILURE" == init || ( "$TEST_FAILURE" == bind && "$*" == */manager* ) ]]; then
         printf 'MOCK_MKDIR_PERMISSION_DENIED\n' >&2
         return 1
     fi
@@ -47,6 +55,8 @@ cd() {
 docker() {
     case "$*" in
         --version) printf 'Docker version mock, build mock\n' ;;
+        'stop l4d2 l4d2-manager'|'rm -f l4d2 l4d2-manager'|'volume rm l4d2_l4d2-'*)
+            printf 'MOCK_REMOVE %s\n' "$*" ;;
         'compose up -d'|'compose restart l4d2 l4d2-manager')
             printf 'MOCK_DOCKER_DEPLOY\n'
             if [[ "$TEST_FAILURE" == docker ]]; then
@@ -64,7 +74,7 @@ seed_instance() {
 }
 `;
 
-function run({ input = '', entry = 'main', failure = '', uid = '0', fixture = '' } = {}) {
+function run({ input = '', entry = 'main', failure = '', uid = '0', fixture = '', inspect } = {}) {
   const root = fs.mkdtempSync(path.join(tempRoot, 'l4d2-manage-test-'));
   const base = path.join(root, 'base');
   const config = path.join(base, '.config', 'instances', 'l4d2.conf');
@@ -79,7 +89,9 @@ function run({ input = '', entry = 'main', failure = '', uid = '0', fixture = ''
     assert.ok(!script.includes('readonly BASE_DIR="/data/l4d2"'));
     const scriptPath = path.join(root, 'harness.sh');
     fs.writeFileSync(scriptPath, script);
-    if (fixture === 'config_directory') {
+    if (typeof fixture === 'function') {
+      fixture(base);
+    } else if (fixture === 'config_directory') {
       fs.mkdirSync(config, { recursive: true });
     } else if (fixture === 'compose_directory') {
       fs.mkdirSync(compose, { recursive: true });
@@ -95,7 +107,21 @@ STEAM_API_KEY=${legacyKey}
 `);
     } else if (fixture === 'legacy_compose') {
       fs.mkdirSync(base);
-      fs.writeFileSync(compose, `services:
+      fs.writeFileSync(compose, `volumes:
+  l4d2-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${shellPath(base)}/old game
+  l4d2-plugins:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${shellPath(base)}/old plugins
+  l4d2-manager-data:
+services:
   l4d2:
     image: laoyutang/l4d2-pure:latest
     environment:
@@ -115,6 +141,7 @@ STEAM_API_KEY=${legacyKey}
     const env = { ...process.env, BASH_ENV: '/dev/null', ENV: '/dev/null',
       LC_ALL: 'C.UTF-8', TEST_FAILURE: failure, TEST_UID: uid };
     delete env.SHELLOPTS;
+    if (typeof input === 'function') input = input(shellPath(base));
     const result = spawnSync(bash, ['--noprofile', '--norc', shellPath(scriptPath)], {
       cwd: root, env, input: Buffer.from(input), encoding: 'utf8', timeout: 10000,
       maxBuffer: 1024 * 1024, windowsHide: true
@@ -123,7 +150,8 @@ STEAM_API_KEY=${legacyKey}
     assert.doesNotMatch(result.stderr, /UNEXPECTED_/);
     const readFile = name => fs.statSync(name, { throwIfNoEntry: false })?.isFile()
       ? fs.readFileSync(name, 'utf8') : '';
-    return { ...result, baseExists: fs.existsSync(base),
+    inspect?.(base);
+    return { ...result, base: shellPath(base), baseExists: fs.existsSync(base),
       configExists: fs.existsSync(config), config: readFile(config), compose: readFile(compose),
       deployCalls: (result.stdout.match(/MOCK_DOCKER_DEPLOY/g) || []).length,
       clearCalls: (result.stdout.match(/TRACE_CLEAR/g) || []).length };
@@ -135,8 +163,8 @@ STEAM_API_KEY=${legacyKey}
   }
 }
 
-test('script version is 1.1.2', () => {
-  assert.match(source, /^readonly SCRIPT_VERSION="1\.1\.2"$/m);
+test('script version is 1.2.0', () => {
+  assert.match(source, /^readonly SCRIPT_VERSION="1\.2\.0"$/m);
 });
 
 for (const [label, input, defaultValue, accepted] of [
@@ -176,6 +204,7 @@ for (const answer of ['y', 'Y', '']) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.deployCalls, 1);
     assert.equal(result.configExists, true);
+    assertVolumes(result.compose, 'l4d2', []);
     assert.doesNotMatch(result.config + result.compose, /STEAM_API_KEY/);
     assert.match(result.stdout, /安装完成/);
   });
@@ -250,9 +279,169 @@ test('add instance also stops on Docker failure', () => {
   assert.doesNotMatch(result.stdout, /已创建并启动/);
 });
 
+// Start in the instance menu. Accept the suggested ports and tick rate, decline VAC.
+const addInstance = (paths, confirm = 'y') => '1\nTEST_ONLY\nTEST_ONLY\n\n\n\nn\n' +
+  (paths ? 'y\n' + paths.join('\n') + '\n' : 'n\n') + confirm + '\n\n';
+const defaults = ['', '', ''];
+const dirs = ['game', 'plugins', 'manager'];
+
+function assertVolumes(compose, name, devices) {
+  for (const [i, suffix] of ['data', 'plugins', 'manager-data'].entries()) {
+    const volume = name + '-' + suffix;
+    const body = compose.match(new RegExp('^  ' + volume + ':\\n((?:    .+\\n)*)', 'm'))?.[1];
+    assert.equal(body, devices[i] ? '    driver: local\n    driver_opts:\n      type: none\n' +
+      "      o: bind\n      device: '" + devices[i] + "'\n" : '', volume);
+  }
+}
+
+test('instance menu creates three separate bind directories per instance', () => {
+  const names = ['l4d2', 'l4d2-1'];
+  const result = run({
+    input: '3\n' + addInstance(defaults).repeat(2) + '0\n0\n',
+    inspect(base) {
+      for (const name of names) {
+        for (const dir of dirs) assert.ok(fs.statSync(path.join(base, 'instances', name, dir)).isDirectory());
+      }
+    }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.deployCalls, 2);
+  assert.match(result.config, /^BIND_MANAGER_DIR=.+\/instances\/l4d2\/manager$/m);
+  for (const name of names) {
+    assertVolumes(result.compose, name, dirs.map(dir => result.base + '/instances/' + name + '/' + dir));
+    assert.ok(result.compose.includes('      - ' + name + '-manager-data:/data\n'));
+  }
+});
+
+test('custom bind paths survive config reload and Compose-only import', () => {
+  const result = run({
+    input: base => '3\n' + addInstance([base + '/my game', base + '/add # ons', base + "/admin's $HOME"]) + '0\n0\n'
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const devices = [
+    result.base + '/my game', result.base + '/add # ons', result.base + "/admin''s $$HOME"
+  ];
+  assertVolumes(result.compose, 'l4d2', devices);
+  const imported = run({
+    input: '0\n',
+    fixture(base) {
+      fs.mkdirSync(base);
+      fs.writeFileSync(path.join(base, 'docker-compose.yaml'), result.compose);
+    }
+  });
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(imported.deployCalls, 0);
+  assertVolumes(imported.compose, 'l4d2', devices);
+});
+
+for (const edit of [false, true]) {
+  test('mixed instances keep legacy volume types ' + (edit ? 'after editing' : 'on first generation'), () => {
+    const result = run({
+      fixture(base) {
+        const folder = path.join(base, '.config', 'instances');
+        fs.mkdirSync(folder, { recursive: true });
+        const settings = 'ADMIN_PASSWORD=TEST_ADMIN\nRCON_PASSWORD=TEST_RCON\nTICK=60\nVAC=true\n';
+        fs.writeFileSync(path.join(folder, 'l4d2-1.conf'), settings + 'GAME_PORT=27025\nMANAGER_PORT=27030\n' +
+          'BIND_MOUNT=true\nBIND_DATA_DIR="$BASE_DIR/old game"\nBIND_PLUGINS_DIR="$BASE_DIR/old plugins"\n');
+        fs.writeFileSync(path.join(folder, 'l4d2-2.conf'), settings + 'GAME_PORT=27035\nMANAGER_PORT=27040\n');
+      },
+      entry: 'BIND_MANAGER_DIR="$BASE_DIR/stale"\nmain',
+      input: '3\n' + addInstance(defaults) + (edit ? '2\n2\ns\ny\n\n\n' : '') + '0\n0\n',
+      inspect(base) {
+        const saved = fs.readFileSync(path.join(base, '.config', 'instances', 'l4d2-1.conf'), 'utf8');
+        if (edit) assert.match(saved, /^BIND_MANAGER_DIR=''$/m);
+        else assert.doesNotMatch(saved, /BIND_MANAGER_DIR/);
+        assert.ok(!fs.existsSync(path.join(base, 'instances', 'l4d2-1')));
+      }
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.deployCalls, edit ? 2 : 1);
+    assertVolumes(result.compose, 'l4d2', dirs.map(dir => result.base + '/instances/l4d2/' + dir));
+    assertVolumes(result.compose, 'l4d2-1', [result.base + '/old game', result.base + '/old plugins']);
+    assertVolumes(result.compose, 'l4d2-2', []);
+  });
+}
+
+test('declining bind keeps three ordinary volumes', () => {
+  const result = run({ input: '3\n' + addInstance() + '0\n0\n' });
+  assert.equal(result.status, 0, result.stderr);
+  assertVolumes(result.compose, 'l4d2', []);
+});
+
+test('cancelling creation leaves no bind directories or config', () => {
+  const result = run({
+    input: '3\n' + addInstance(defaults, 'n') + '0\n0\n',
+    inspect(base) { assert.ok(!fs.existsSync(path.join(base, 'instances'))); }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.configExists, false);
+  assert.equal(result.deployCalls, 0);
+});
+
+test('relative manager directory stops before creating directories or deploying', () => {
+  const result = run({ input: '3\n' + addInstance(['', '', './manager']) });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /面板数据目录.*绝对路径/);
+  assert.equal(result.configExists, false);
+  assert.equal(result.deployCalls, 0);
+});
+
+test('a newline in a saved bind path cannot truncate existing Compose', () => {
+  const result = run({
+    entry: 'generate_compose',
+    fixture(base) {
+      const folder = path.join(base, '.config', 'instances');
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, 'l4d2.conf'), "BIND_MOUNT=true\nBIND_MANAGER_DIR=$'/bad\\npath'\n");
+      fs.writeFileSync(path.join(base, 'docker-compose.yaml'), 'keep');
+    }
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /绑定目录含有控制字符/);
+  assert.equal(result.compose, 'keep');
+});
+
+test('missing device on a second instance prevents a partial Compose import', () => {
+  const original = 'volumes:\n  l4d2-1-manager-data:\n    driver_opts:\n      o: bind\nservices:\n  l4d2:\n  l4d2-1:\n';
+  const result = run({
+    input: '0\n',
+    fixture(base) {
+      fs.mkdirSync(base);
+      fs.writeFileSync(path.join(base, 'docker-compose.yaml'), original);
+    }
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /无法读取绑定目录.*l4d2-1-manager-data/);
+  assert.equal(result.configExists, false);
+  assert.equal(result.compose, original);
+});
+
+test('adding then deleting an instance keeps bind contents and removes the same three Docker volumes', () => {
+  const files = base => dirs.map(dir => path.join(base, 'instances', 'l4d2', dir, 'existing.txt'));
+  const result = run({
+    fixture(base) {
+      for (const file of files(base)) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, 'keep');
+      }
+    },
+    input: '3\n' + addInstance(defaults) + '3\n1\ny\n\n0\n0\n',
+    inspect(base) {
+      for (const file of files(base)) assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+    }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.configExists, false);
+  assert.equal(result.compose, '');
+  assert.deepEqual(result.stdout.match(/^MOCK_REMOVE .+$/gm), [
+    'MOCK_REMOVE stop l4d2 l4d2-manager', 'MOCK_REMOVE rm -f l4d2 l4d2-manager',
+    'MOCK_REMOVE volume rm l4d2_l4d2-data', 'MOCK_REMOVE volume rm l4d2_l4d2-plugins',
+    'MOCK_REMOVE volume rm l4d2_l4d2-manager-data'
+  ]);
+});
+
 test('bind directory failure stops before saving or deploying', () => {
-  const result = run({ entry: 'ensure_dirs\nadd_instance', failure: 'bind',
-    input: 'TEST_ONLY\nTEST_ONLY\n\n\n\nn\ny\n./bind-data\n./bind-plugins\ny\n' });
+  const result = run({ failure: 'bind', input: '3\n' + addInstance(defaults) });
   assert.equal(result.status, 1);
   assert.equal(result.deployCalls, 0);
   assert.equal(result.configExists, false);
@@ -279,6 +468,9 @@ for (const [fixture, entry, input, deployCalls] of [
     assert.match(result.config, /^GAME_PORT=27016\nMANAGER_PORT=27021\nADMIN_PASSWORD=TEST_ADMIN\nRCON_PASSWORD=TEST_RCON\nTICK=60\nVAC=true$/m);
     assert.match(result.compose, /"27021:27020"/);
     assert.match(result.compose, /L4D2_MANAGER_PASSWORD=TEST_ADMIN/);
+    if (fixture === 'legacy_compose') {
+      assertVolumes(result.compose, 'l4d2', [result.base + '/old game', result.base + '/old plugins']);
+    }
     assert.doesNotMatch(result.config + result.compose, /STEAM_API_KEY/);
     assert.ok(!(result.stdout + result.stderr).includes(legacyKey));
   });

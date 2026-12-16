@@ -6,7 +6,7 @@
 set -o pipefail
 
 # ─── 常量 ───
-readonly SCRIPT_VERSION="1.1.2"
+readonly SCRIPT_VERSION="1.2.0"
 readonly BASE_DIR="/data/l4d2"
 readonly CONFIG_DIR="${BASE_DIR}/.config"
 readonly INSTANCE_DIR="${CONFIG_DIR}/instances"
@@ -216,7 +216,16 @@ save_instance_config() {
         printf 'BIND_MOUNT=%s\n' "${BIND_MOUNT:-false}"
         printf 'BIND_DATA_DIR=%q\n' "${BIND_DATA_DIR:-}"
         printf 'BIND_PLUGINS_DIR=%q\n' "${BIND_PLUGINS_DIR:-}"
+        printf 'BIND_MANAGER_DIR=%q\n' "${BIND_MANAGER_DIR:-}"
     } > "$conf" || fatal_error "保存实例配置失败：${conf}"
+}
+
+# 旧配置可能缺少全部或部分 Bind 字段，每次读取前都清空，避免沿用上一实例的路径。
+load_instance_config() {
+    GAME_PORT="" MANAGER_PORT="" ADMIN_PASSWORD="" RCON_PASSWORD="" TICK="" VAC=""
+    BIND_MOUNT=false BIND_DATA_DIR="" BIND_PLUGINS_DIR="" BIND_MANAGER_DIR=""
+    # shellcheck source=/dev/null
+    source "$1" || fatal_error "无法读取实例配置：$1"
 }
 
 # 加载镜像加速源配置
@@ -263,9 +272,9 @@ check_port_conflict() {
         local conf_name
         conf_name=$(basename "$conf" .conf)
         [[ "$conf_name" == "$skip_name" ]] && continue
-        local GAME_PORT="" MANAGER_PORT=""
-        # shellcheck source=/dev/null
-        source "$conf"
+        local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
+        local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+        load_instance_config "$conf"
         if [[ "$GAME_PORT" == "$port" || "$MANAGER_PORT" == "$port" ]]; then
             echo "$conf_name"
             return 0
@@ -287,8 +296,24 @@ list_env() {
     printf '%s\n' "      - ${key}=${val}"
 }
 
+# 无绑定目录时保留原来的普通具名卷，包括旧版两目录实例的面板卷。
+write_compose_volume() {
+    local volume="$1" dir="$2"
+    printf '  %s:\n' "$volume"
+    [[ "$BIND_MOUNT" == "true" && -n "$dir" ]] || return 0
+    [[ "$dir" != *[[:cntrl:]]* ]] || fatal_error "绑定目录含有控制字符：$volume"
+
+    # YAML 单引号内用两个单引号表示字面量，Compose 用 $$ 表示字面量 $。
+    dir=${dir//\'/\'\'}
+    dir=${dir//\$/\$\$}
+    printf '%s\n' "    driver: local" "    driver_opts:" "      type: none" "      o: bind"
+    printf "      device: '%s'\n" "$dir"
+}
+
 generate_compose() {
-    local instances
+    local instances name
+    local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
+    local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
     instances=$(list_instance_names)
 
     if [[ -z "$instances" ]]; then
@@ -300,43 +325,28 @@ generate_compose() {
     game_image=$(get_image "$IMAGE_GAME")
     manager_image=$(get_image "$IMAGE_MANAGER")
 
-    # 逐行写入，使用 printf '%s\n' 避免 echo -e 解释字符串内部的转义序列
-    {
+    # 先检查所有实例的目录，避免无效路径导致原 Compose 被截断。
+    local volumes
+    volumes=$(
         printf '%s\n' "volumes:"
         for name in $instances; do
-            local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR
-            # shellcheck source=/dev/null
-            source "${INSTANCE_DIR}/${name}.conf" || fatal_error "无法读取实例配置：${name}"
-            if [[ "${BIND_MOUNT:-false}" == "true" ]]; then
-                printf '%s\n' "  ${name}-data:"
-                printf '%s\n' "    driver: local"
-                printf '%s\n' "    driver_opts:"
-                printf '%s\n' "      type: none"
-                printf '%s\n' "      o: bind"
-                printf '%s\n' "      device: ${BIND_DATA_DIR}"
-                printf '%s\n' "  ${name}-plugins:"
-                printf '%s\n' "    driver: local"
-                printf '%s\n' "    driver_opts:"
-                printf '%s\n' "      type: none"
-                printf '%s\n' "      o: bind"
-                printf '%s\n' "      device: ${BIND_PLUGINS_DIR}"
-                printf '%s\n' "  ${name}-manager-data:"
-            else
-                printf '%s\n' "  ${name}-data:"
-                printf '%s\n' "  ${name}-plugins:"
-                printf '%s\n' "  ${name}-manager-data:"
-            fi
+            load_instance_config "${INSTANCE_DIR}/${name}.conf"
+            write_compose_volume "${name}-data" "$BIND_DATA_DIR"
+            write_compose_volume "${name}-plugins" "$BIND_PLUGINS_DIR"
+            write_compose_volume "${name}-manager-data" "$BIND_MANAGER_DIR"
         done
-        printf '\n'
+    ) || exit 1
+
+    # 逐行写入，使用 printf '%s\n' 避免 echo -e 解释字符串内部的转义序列
+    {
+        printf '%s\n\n' "$volumes"
         printf '%s\n' "networks:"
         printf '%s\n' "  l4d2-network:"
         printf '\n'
         printf '%s\n' "services:"
 
         for name in $instances; do
-            local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR
-            # shellcheck source=/dev/null
-            source "${INSTANCE_DIR}/${name}.conf" || fatal_error "无法读取实例配置：${name}"
+            load_instance_config "${INSTANCE_DIR}/${name}.conf"
 
             printf '%s\n' "  ${name}:"
             printf '%s\n' "    image: ${game_image}"
@@ -550,14 +560,29 @@ migrate_image_tags() {
 #  实例管理函数
 # ═══════════════════════════════════════════
 
-# 从 compose 文件中提取某个服务的块内容（从服务 key 行到下一个同级服务前）
-_get_compose_service_block() {
-    local file="$1" service="$2"
-    awk -v key="  ${service}:" '
+# 提取脚本生成的服务或具名卷配置块
+_get_compose_block() {
+    local file="$1" name="$2"
+    awk -v key="  ${name}:" '
         $0 == key { in_block=1; next }
-        in_block && /^  [a-zA-Z]/ { in_block=0 }
+        in_block && /^(  )?[a-zA-Z]/ { exit }
         in_block { print }
     ' "$file"
+}
+
+# 仅在缺少实例配置时，从本脚本生成的 Compose 恢复绑定目录。旧版 device 未加引号。
+_get_compose_bind_dir() {
+    local block dir
+    block=$(_get_compose_block "$COMPOSE_FILE" "$1") || fatal_error "无法读取数据卷：$1"
+    grep -qx '      o: bind' <<< "$block" || return 0
+    dir=$(sed -n 's/^      device: //p' <<< "$block")
+    if [[ "$dir" == \'*\' ]]; then
+        dir=${dir:1:-1}
+        dir=${dir//\'\'/\'}
+        dir=${dir//\$\$/\$}
+    fi
+    [[ -n "$dir" && "$dir" != *[[:cntrl:]]* ]] || fatal_error "无法读取绑定目录：$1"
+    printf '%s' "$dir"
 }
 
 # 从服务块内容中提取某个环境变量的值（自动去除行内注释和引号）
@@ -588,8 +613,7 @@ try_import_existing() {
     local image_line
     image_line=$(grep -m1 'l4d2-pure' "$COMPOSE_FILE" 2>/dev/null | sed 's/.*image: *//' | tr -d '"'"'" || echo "")
     if [[ "$image_line" == *"/"*"/"*"/"* ]]; then
-        local mirror
-        mirror=$(echo "$image_line" | sed "s|/laoyutang/.*||")
+        local mirror="${image_line%%/laoyutang/*}"
         mirror=$(normalize_mirror_url "$mirror")
         if [[ -n "$mirror" ]]; then
             MIRROR_URL="$mirror"
@@ -607,11 +631,28 @@ try_import_existing() {
         return
     fi
 
-    local imported=0
+    # 先读完所有卷，避免后续实例的路径无效时仅导入部分实例。
+    local imported=0 name suffix
+    local -A bind_dirs=()
+    for name in $instance_names; do
+        for suffix in data plugins manager-data; do
+            bind_dirs["$name-$suffix"]=$(_get_compose_bind_dir "$name-$suffix") || exit 1
+        done
+    done
+
+    local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
     for name in $instance_names; do
         local game_block manager_block
-        game_block=$(_get_compose_service_block "$COMPOSE_FILE" "$name")
-        manager_block=$(_get_compose_service_block "$COMPOSE_FILE" "${name}-manager")
+        game_block=$(_get_compose_block "$COMPOSE_FILE" "$name")
+        manager_block=$(_get_compose_block "$COMPOSE_FILE" "${name}-manager")
+
+        BIND_MOUNT=false
+        BIND_DATA_DIR=${bind_dirs[$name-data]}
+        BIND_PLUGINS_DIR=${bind_dirs[$name-plugins]}
+        BIND_MANAGER_DIR=${bind_dirs[$name-manager-data]}
+        if [[ -n "$BIND_DATA_DIR" || -n "$BIND_PLUGINS_DIR" || -n "$BIND_MANAGER_DIR" ]]; then
+            BIND_MOUNT=true
+        fi
 
         GAME_PORT=$(_get_compose_env "$game_block" "L4D2_PORT")
         GAME_PORT="${GAME_PORT:-27015}"
@@ -656,6 +697,7 @@ try_import_existing() {
 
 # 一键安装启动（首次快捷入口）
 quick_setup() {
+    local BIND_MOUNT=false BIND_DATA_DIR="" BIND_PLUGINS_DIR="" BIND_MANAGER_DIR=""
     clear
     print_banner
     print_section "一键安装启动"
@@ -772,6 +814,18 @@ quick_setup() {
     press_enter
 }
 
+# local 驱动需要宿主机绝对路径。路径按原文读取，不展开变量或反斜杠。
+read_bind_dir() {
+    local dir
+    dir=$(read_input "$1" "$2") || exit 1
+    dir=${dir%$'\r'}
+    dir=${dir:-$2}
+    if [[ "$dir" != /* || "$dir" == *[[:cntrl:]]* ]]; then
+        fatal_error "$1 需要不含控制字符的绝对路径。"
+    fi
+    printf '%s' "$dir"
+}
+
 # 添加新实例
 add_instance() {
     require_docker || return
@@ -848,19 +902,16 @@ add_instance() {
     # ── 5. 具名卷 bind 模式 ──
     echo ""
     echo -e "  ${YELLOW}⚠  高级选项：Bind 挂载模式${NC}"
-    echo -e "  ${DIM}用途：将游戏/插件数据目录挂载到其他数据盘（如 /mnt/data）或多个实例绑定相同目录${NC}"
-    echo -e "  ${DIM}注意：目录必须提前存在且权限正确，配置后不可更改。实例删除后，绑定路径不会自动删除${NC}"
+    echo -e "  ${DIM}可分别指定游戏、插件库和面板数据的绝对路径。请为每个实例使用独立的面板目录。${NC}"
+    echo -e "  ${DIM}确认后创建缺少的目录，已有目录会直接复用。删除实例会保留绑定目录及其内容。${NC}"
     echo -e "  ${DIM}如无特殊需求（如独立数据盘），请直接回车跳过${NC}"
-    BIND_MOUNT="false"
-    BIND_DATA_DIR=""
-    BIND_PLUGINS_DIR=""
+    local BIND_MOUNT=false BIND_DATA_DIR="" BIND_PLUGINS_DIR="" BIND_MANAGER_DIR=""
     if confirm "是否启用 bind 挂载（不了解请选 N）" "n"; then
         BIND_MOUNT="true"
-        local default_data="/data/l4d2/${name}-data"
-        local default_plugins="/data/l4d2/${name}-plugins"
-        BIND_DATA_DIR=$(read_input "游戏数据目录 (将自动创建)" "$default_data") || exit 1
-        BIND_PLUGINS_DIR=$(read_input "插件数据目录 (将自动创建)" "$default_plugins") || exit 1
-        mkdir -p "$BIND_DATA_DIR" "$BIND_PLUGINS_DIR" || fatal_error "创建 bind 挂载目录失败。"
+        local instance_root="${BASE_DIR}/instances/${name}"
+        BIND_DATA_DIR=$(read_bind_dir "游戏数据目录" "${instance_root}/game") || exit 1
+        BIND_PLUGINS_DIR=$(read_bind_dir "插件库目录" "${instance_root}/plugins") || exit 1
+        BIND_MANAGER_DIR=$(read_bind_dir "面板数据目录" "${instance_root}/manager") || exit 1
     fi
 
     # ── 6. 自动生成 RCON 密码 ──
@@ -876,8 +927,9 @@ add_instance() {
     echo -e "  VAC 验证:      ${BOLD}${VAC}${NC}"
     echo -e "  RCON 密码:     ${BOLD}${RCON_PASSWORD}${NC} ${DIM}(自动生成)${NC}"
     if [[ "$BIND_MOUNT" == "true" ]]; then
-        echo -e "  Bind 数据目录: ${BOLD}${BIND_DATA_DIR}${NC}"
-        echo -e "  Bind 插件目录: ${BOLD}${BIND_PLUGINS_DIR}${NC}"
+        printf '  Bind 游戏目录: %s\n' "$BIND_DATA_DIR"
+        printf '  Bind 插件目录: %s\n' "$BIND_PLUGINS_DIR"
+        printf '  Bind 面板目录: %s\n' "$BIND_MANAGER_DIR"
     fi
     echo ""
 
@@ -887,6 +939,9 @@ add_instance() {
     fi
 
     # ── 保存配置 ──
+    if [[ "$BIND_MOUNT" == "true" ]]; then
+        mkdir -p -- "$BIND_DATA_DIR" "$BIND_PLUGINS_DIR" "$BIND_MANAGER_DIR" || fatal_error "创建 bind 挂载目录失败。"
+    fi
     save_instance_config "$name"
     print_success "实例配置已保存"
     generate_compose
@@ -941,9 +996,9 @@ select_instance() {
     local i=1
     local instance_array=()
     for name in $instances; do
-        local GAME_PORT="" MANAGER_PORT=""
-        # shellcheck source=/dev/null
-        source "${INSTANCE_DIR}/${name}.conf"
+        local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
+        local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+        load_instance_config "${INSTANCE_DIR}/${name}.conf"
         print_menu_item "$i" "[${name}]" "游戏:${GAME_PORT} 面板:${MANAGER_PORT}" >&2
         instance_array+=("$name")
         ((i++))
@@ -1125,8 +1180,8 @@ edit_instance() {
 
     # 加载当前配置到局部变量
     local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
-    # shellcheck source=/dev/null
-    source "${INSTANCE_DIR}/${target}.conf"
+    local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+    load_instance_config "${INSTANCE_DIR}/${target}.conf"
 
     while true; do
         clear
@@ -1187,8 +1242,8 @@ remove_instance() {
     target=$(select_instance "选择要删除的实例") || return
 
     echo ""
-    print_warn "即将删除实例 [${target}] 及其所有游戏数据！"
-    print_warn "此操作不可恢复！"
+    print_warn "即将删除实例 [${target}] 的容器、配置和数据卷。普通卷内的数据将无法恢复！"
+    print_warn "Bind 绑定的宿主机目录会保留。旧版仅绑定游戏和插件的实例仍会删除面板数据卷。"
     echo ""
 
     if ! confirm "确认删除实例 [${target}]" "n"; then
@@ -1239,9 +1294,9 @@ show_instances() {
 
     local i=1
     for name in $instances; do
-        local GAME_PORT="" MANAGER_PORT="" TICK="" VAC=""
-        # shellcheck source=/dev/null
-        source "${INSTANCE_DIR}/${name}.conf"
+        local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
+        local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+        load_instance_config "${INSTANCE_DIR}/${name}.conf"
 
         # 容器状态
         local game_status manager_status
