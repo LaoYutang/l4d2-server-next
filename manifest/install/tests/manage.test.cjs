@@ -71,11 +71,12 @@ rm() {
 find() {
     guard_test_leaf "$(pwd -P)"
     [[ "$*" == '-P . -xdev -depth -mindepth 1 -delete' ]] || { printf 'UNEXPECTED_FIND\n' >&2; exit 97; }
+    if [[ "$TEST_FAILURE" == cleanup_failed && "$PWD" == */plugins ]]; then return 1; fi
     command find "$@"
 }
 rmdir() {
     [[ "$#" == 2 && "$1" == -- ]] || { printf 'UNEXPECTED_RMDIR\n' >&2; exit 97; }
-    guard_test_leaf "$2"
+    [[ "$2" == "$BASE_DIR/instances/l4d2" ]] || guard_test_leaf "$2"
     command rmdir "$@"
 }
 stat() {
@@ -560,8 +561,11 @@ test('adding then deleting an instance keeps bind contents and removes the same 
 const addAndSelectRemoval = '3\n' + addInstance(defaultRoot) + '3\n1\n';
 const confirmRemoval = (cleanup = 'y') => 'y\n' + cleanup + '\n\n0\n0\n';
 const inspectKept = kept => base => {
+  const root = path.join(base, 'instances', 'l4d2');
+  assert.ok(fs.statSync(path.dirname(root)).isDirectory());
+  assert.equal(fs.existsSync(root), kept.length > 0, 'default instance root');
   for (const dir of dirs) {
-    const leaf = path.join(base, 'instances', 'l4d2', dir);
+    const leaf = path.join(root, dir);
     if (kept.includes(dir)) assert.equal(fs.readFileSync(path.join(leaf, 'mock.txt'), 'utf8'), 'data');
     else assert.equal(fs.existsSync(leaf), false, dir);
   }
@@ -620,6 +624,25 @@ test('legacy two-directory binds are listed and retained without ownership recor
   assert.doesNotMatch(result.stdout, /面板目录:/);
 });
 
+test('removing all three children leaves unrelated and hidden files in the instance root', () => {
+  const files = ['.keep', 'notes.txt'];
+  const result = run({
+    fixture(base) {
+      const root = path.join(base, 'instances', 'l4d2');
+      fs.mkdirSync(root, { recursive: true });
+      for (const file of files) fs.writeFileSync(path.join(root, file), 'keep');
+    },
+    input: addAndSelectRemoval + confirmRemoval(),
+    inspect(base) {
+      const root = path.join(base, 'instances', 'l4d2');
+      assert.deepEqual(fs.readdirSync(root).sort(), files);
+      for (const file of files) assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), 'keep');
+    }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.configExists, false);
+});
+
 test('cleanup preserves the default root, unrelated files and pre-existing children', () => {
   const result = run({
     fixture(base) {
@@ -668,6 +691,20 @@ test('cleanup skips shared and overlapping binds of other instances', () => {
   assert.match(result.compose, /l4d2-1-manager-data:/);
 });
 
+test('an empty instance root is kept if another instance references a path under it', () => {
+  const result = run({
+    fixture(base) {
+      legacyBindConfig(base, 'l4d2-1', ['instances/l4d2/reserved', 'old plugins', 'old panel']);
+    },
+    input: addAndSelectRemoval + confirmRemoval(),
+    inspect(base) {
+      assert.deepEqual(fs.readdirSync(path.join(base, 'instances', 'l4d2')), []);
+    }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /保留实例根目录.*独占性/);
+});
+
 test('removing the first of two instances tolerates unrelated Docker netns mounts', () => {
   const result = run({
     failure: 'docker_netns',
@@ -689,7 +726,8 @@ for (const [failure, kept, reason] of [
   ['in_use', ['game', 'plugins']], ['mounted', ['game'], /目录内存在挂载点/], ['replaced', ['plugins']], ['unknown', dirs],
   ['alias', ['game']], ['mounted_source', ['manager'], /与其他挂载的源路径重叠/], ['mismatch', ['manager']],
   ['nested_netns', ['game'], /目录内存在挂载点/], ['invalid_root', dirs, /无法识别挂载记录/],
-  ['malformed_netns', dirs, /无法识别挂载记录/], ['unreadable_mounts', dirs, /无法读取挂载表/]
+  ['malformed_netns', dirs, /无法识别挂载记录/], ['unreadable_mounts', dirs, /无法读取挂载表/],
+  ['cleanup_failed', ['plugins'], /清理失败/]
 ]) {
   test('cleanup skips protected paths: ' + failure, () => {
     const result = run({ failure, input: addAndSelectRemoval + confirmRemoval(), inspect: inspectKept(kept) });
