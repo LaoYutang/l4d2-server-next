@@ -52,13 +52,88 @@ cd() {
     fi
     builtin cd "$@"
 }
+guard_test_leaf() {
+    case "$1" in
+        "$BASE_DIR"/instances/l4d2/game|"$BASE_DIR"/instances/l4d2/plugins|"$BASE_DIR"/instances/l4d2/manager) ;;
+        *) printf 'UNEXPECTED_DELETE %s\n' "$1" >&2; exit 97 ;;
+    esac
+}
+rm() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            -f|--|"$INSTANCE_DIR"/l4d2.conf|"$COMPOSE_FILE"|"$BASE_DIR"/left4dead2) ;;
+            *) printf 'UNEXPECTED_RM %s\n' "$arg" >&2; exit 97 ;;
+        esac
+    done
+    command rm "$@"
+}
+find() {
+    guard_test_leaf "$(pwd -P)"
+    [[ "$*" == '-P . -xdev -depth -mindepth 1 -delete' ]] || { printf 'UNEXPECTED_FIND\n' >&2; exit 97; }
+    command find "$@"
+}
+rmdir() {
+    [[ "$#" == 2 && "$1" == -- ]] || { printf 'UNEXPECTED_RMDIR\n' >&2; exit 97; }
+    guard_test_leaf "$2"
+    command rmdir "$@"
+}
+stat() {
+    if [[ "$TEST_FAILURE" == replaced && "$*" == *'/plugins' && -f "$BASE_DIR/instances/l4d2/plugins/mock.txt" ]]; then
+        printf '1:1:2000-01-01 00:00:00.000000000 +0000\n'
+    else
+        command stat "$@"
+    fi
+}
+realpath() {
+    if [[ "$TEST_FAILURE" == alias && "$1" == -e && "$3" == */game && -f "$3/mock.txt" ]]; then
+        printf '%s/elsewhere\n' "$BASE_DIR"
+    else
+        command realpath "$@"
+    fi
+}
+read_mountinfo() {
+    printf '1 0 8:1 / / rw - ext4 /dev/mock rw\n'
+    if [[ "$TEST_FAILURE" == mounted ]]; then
+        printf '2 1 8:1 /other %s/game/sub rw - ext4 /dev/mock rw\n' "$BASE_DIR/instances/l4d2"
+    elif [[ "$TEST_FAILURE" == mounted_source ]]; then
+        printf '2 1 8:1 %s/manager /elsewhere rw - ext4 /dev/mock rw\n' "$BASE_DIR/instances/l4d2"
+    fi
+}
 docker() {
+    local root="$BASE_DIR/instances/l4d2" dir
     case "$*" in
         --version) printf 'Docker version mock, build mock\n' ;;
+        'context inspect --format '*) printf 'unix:///var/run/docker.sock\n' ;;
+        'ps -a --format {{.Names}}')
+            if [[ "$TEST_FAILURE" == inventory ]]; then return 1; fi
+            if [[ "$TEST_FAILURE" != retry ]]; then printf 'l4d2\nl4d2-manager\n'; fi ;;
+        'volume ls --format {{.Name}}')
+            if [[ "$TEST_FAILURE" != retry ]]; then printf 'l4d2_l4d2-data\n'; fi
+            printf 'l4d2_l4d2-plugins\nl4d2_l4d2-manager-data\n' ;;
         'stop l4d2 l4d2-manager'|'rm -f l4d2 l4d2-manager'|'volume rm l4d2_l4d2-'*)
-            printf 'MOCK_REMOVE %s\n' "$*" ;;
+            printf 'MOCK_REMOVE %s\n' "$*"
+            if [[ "$TEST_FAILURE" == container && "$1" == rm ]] ||
+                [[ "$TEST_FAILURE" == volume && "$*" == 'volume rm l4d2_l4d2-plugins' ]]; then
+                return 1
+            fi ;;
+        'volume ls -q')
+            if [[ "$TEST_FAILURE" == unknown ]]; then return 1; fi
+            if [[ "$TEST_FAILURE" == in_use ]]; then printf 'shared\n'; fi ;;
+        'ps -aq')
+            if [[ "$TEST_FAILURE" == in_use ]]; then printf 'other\n'; fi ;;
+        'volume inspect --format '*' l4d2_l4d2-data') printf '%s/game\n' "$root" ;;
+        'volume inspect --format '*' l4d2_l4d2-plugins') printf '%s/plugins\n' "$root" ;;
+        'volume inspect --format '*' l4d2_l4d2-manager-data')
+            if [[ "$TEST_FAILURE" == mismatch ]]; then printf '%s/inconsistent\n' "$root"
+            else printf '%s/manager\n' "$root"; fi ;;
+        'volume inspect --format '*' shared') printf '%s/plugins\n' "$root" ;;
+        'inspect --format '*' other') printf '%s/game\n' "$root" ;;
         'compose up -d'|'compose restart l4d2 l4d2-manager')
             printf 'MOCK_DOCKER_DEPLOY\n'
+            for dir in "$root"/{game,plugins,manager}; do
+                if [[ -d "$dir" ]]; then printf 'data' > "$dir/mock.txt"; fi
+            done
             if [[ "$TEST_FAILURE" == docker ]]; then
                 printf 'MOCK_COMPOSE_ORIGINAL_ERROR_EXIT_42\n' >&2
                 return 42
@@ -141,6 +216,8 @@ services:
     const env = { ...process.env, BASH_ENV: '/dev/null', ENV: '/dev/null',
       LC_ALL: 'C.UTF-8', TEST_FAILURE: failure, TEST_UID: uid };
     delete env.SHELLOPTS;
+    delete env.DOCKER_HOST;
+    delete env.DOCKER_CONTEXT;
     if (typeof input === 'function') input = input(shellPath(base));
     const result = spawnSync(bash, ['--noprofile', '--norc', shellPath(scriptPath)], {
       cwd: root, env, input: Buffer.from(input), encoding: 'utf8', timeout: 10000,
@@ -425,7 +502,7 @@ test('adding then deleting an instance keeps bind contents and removes the same 
         fs.writeFileSync(file, 'keep');
       }
     },
-    input: '3\n' + addInstance(defaults) + '3\n1\ny\n\n0\n0\n',
+    input: '3\n' + addInstance(defaults) + '3\n1\ny\n\n\n0\n0\n',
     inspect(base) {
       for (const file of files(base)) assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
     }
@@ -438,6 +515,130 @@ test('adding then deleting an instance keeps bind contents and removes the same 
     'MOCK_REMOVE volume rm l4d2_l4d2-data', 'MOCK_REMOVE volume rm l4d2_l4d2-plugins',
     'MOCK_REMOVE volume rm l4d2_l4d2-manager-data'
   ]);
+});
+
+const addAndSelectRemoval = '3\n' + addInstance(defaults) + '3\n1\n';
+const confirmRemoval = (cleanup = 'y') => 'y\n' + cleanup + '\n\n0\n0\n';
+const inspectKept = kept => base => {
+  for (const dir of dirs) {
+    const leaf = path.join(base, 'instances', 'l4d2', dir);
+    if (kept.includes(dir)) assert.equal(fs.readFileSync(path.join(leaf, 'mock.txt'), 'utf8'), 'data');
+    else assert.equal(fs.existsSync(leaf), false, dir);
+  }
+};
+
+for (const answer of ['', 'n', 'yes', 'y']) {
+  test('bind cleanup requires an explicit y, reply ' + JSON.stringify(answer), () => {
+    const result = run({
+      input: addAndSelectRemoval + confirmRemoval(answer),
+      inspect: inspectKept(answer === 'y' ? [] : dirs)
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.configExists, false);
+    const [, listed] = result.stdout.split('以下为绑定的宿主机目录');
+    assert.ok(listed);
+    for (const dir of dirs) assert.ok(listed.includes(result.base + '/instances/l4d2/' + dir));
+  });
+}
+
+for (const [label, input, status] of [['cancel', 'n\n\n0\n0\n', 0], ['EOF at cleanup prompt', 'y\n', 1]]) {
+  test('no removal on ' + label, () => {
+    const result = run({ input: addAndSelectRemoval + input, inspect: inspectKept(dirs) });
+    assert.equal(result.status, status, result.stderr);
+    assert.equal(result.configExists, true);
+    assert.doesNotMatch(result.stdout, /MOCK_REMOVE/);
+  });
+}
+
+test('ordinary volumes need only the instance confirmation', () => {
+  const result = run({ input: '3\n' + addInstance() + '3\n1\ny\n\n0\n0\n' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.configExists, false);
+  assert.doesNotMatch(result.stdout, /以下为绑定的宿主机目录/);
+});
+
+test('legacy two-directory binds are listed and retained without ownership records', () => {
+  const result = run({
+    fixture(base) {
+      const folder = path.join(base, '.config', 'instances');
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, 'l4d2.conf'), 'BIND_MOUNT=true\n' +
+        'BIND_DATA_DIR="$BASE_DIR/instances/l4d2/game"\nBIND_PLUGINS_DIR="$BASE_DIR/instances/l4d2/plugins"\n');
+      for (const dir of ['game', 'plugins']) {
+        const leaf = path.join(base, 'instances', 'l4d2', dir);
+        fs.mkdirSync(leaf, { recursive: true });
+        fs.writeFileSync(path.join(leaf, 'mock.txt'), 'data');
+      }
+    },
+    input: '3\n3\n1\n' + confirmRemoval(),
+    inspect: inspectKept(['game', 'plugins'])
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.configExists, false);
+  assert.ok(result.stdout.includes('游戏目录: ' + result.base + '/instances/l4d2/game'));
+  assert.ok(result.stdout.includes('插件目录: ' + result.base + '/instances/l4d2/plugins'));
+  assert.doesNotMatch(result.stdout, /面板目录:/);
+});
+
+test('cleanup skips pre-existing defaults and custom paths', () => {
+  const result = run({
+    fixture(base) { fs.mkdirSync(path.join(base, 'instances', 'l4d2', 'game'), { recursive: true }); },
+    input: base => '3\n' + addInstance(['', base + '/custom folder', '']) + '3\n1\n' + confirmRemoval(),
+    inspect(base) {
+      inspectKept(['game'])(base);
+      assert.ok(fs.statSync(path.join(base, 'custom folder')).isDirectory());
+    }
+  });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('cleanup skips shared and overlapping binds of other instances', () => {
+  const result = run({
+    input(base) {
+      const root = base + '/instances/l4d2';
+      return '3\n' + addInstance(defaults) + addInstance([root + '/game', root + '/plugins/sub', '']) +
+        '3\n1\n' + confirmRemoval();
+    },
+    inspect: inspectKept(['game', 'plugins'])
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.configExists, false);
+  assert.match(result.compose, /l4d2-1-manager-data:/);
+});
+
+for (const [failure, kept] of [
+  ['in_use', ['game', 'plugins']], ['mounted', ['game']], ['replaced', ['plugins']], ['unknown', dirs],
+  ['alias', ['game']], ['mounted_source', ['manager']], ['mismatch', ['manager']]
+]) {
+  test('cleanup skips protected paths: ' + failure, () => {
+    const result = run({ failure, input: addAndSelectRemoval + confirmRemoval(), inspect: inspectKept(kept) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.configExists, false);
+  });
+}
+
+for (const failure of ['container', 'volume']) {
+  test('failed ' + failure + ' removal keeps the config and all bind files', () => {
+    const result = run({ failure, input: addAndSelectRemoval + confirmRemoval(), inspect: inspectKept(dirs) });
+    assert.equal(result.configExists, true);
+    assert.match(result.stdout, /MOCK_REMOVE/);
+    assert.doesNotMatch(result.stdout, /实例 \[l4d2\] 已删除/);
+  });
+}
+
+test('partial removal can be retried without cleaning local directories', () => {
+  const result = run({ failure: 'retry', input: addAndSelectRemoval + confirmRemoval(), inspect: inspectKept(dirs) });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.configExists, false);
+  assert.deepEqual(result.stdout.match(/^MOCK_REMOVE .+$/gm), [
+    'MOCK_REMOVE volume rm l4d2_l4d2-plugins', 'MOCK_REMOVE volume rm l4d2_l4d2-manager-data'
+  ]);
+});
+
+test('failed Docker inventory cannot be treated as missing resources', () => {
+  const result = run({ failure: 'inventory', input: addAndSelectRemoval + confirmRemoval(), inspect: inspectKept(dirs) });
+  assert.equal(result.configExists, true);
+  assert.doesNotMatch(result.stdout, /MOCK_REMOVE|实例 \[l4d2\] 已删除/);
 });
 
 test('bind directory failure stops before saving or deploying', () => {

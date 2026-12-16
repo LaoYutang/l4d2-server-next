@@ -217,6 +217,9 @@ save_instance_config() {
         printf 'BIND_DATA_DIR=%q\n' "${BIND_DATA_DIR:-}"
         printf 'BIND_PLUGINS_DIR=%q\n' "${BIND_PLUGINS_DIR:-}"
         printf 'BIND_MANAGER_DIR=%q\n' "${BIND_MANAGER_DIR:-}"
+        printf 'BIND_DATA_ID=%q\n' "${BIND_DATA_ID:-}"
+        printf 'BIND_PLUGINS_ID=%q\n' "${BIND_PLUGINS_ID:-}"
+        printf 'BIND_MANAGER_ID=%q\n' "${BIND_MANAGER_ID:-}"
     } > "$conf" || fatal_error "保存实例配置失败：${conf}"
 }
 
@@ -224,6 +227,7 @@ save_instance_config() {
 load_instance_config() {
     GAME_PORT="" MANAGER_PORT="" ADMIN_PASSWORD="" RCON_PASSWORD="" TICK="" VAC=""
     BIND_MOUNT=false BIND_DATA_DIR="" BIND_PLUGINS_DIR="" BIND_MANAGER_DIR=""
+    BIND_DATA_ID="" BIND_PLUGINS_ID="" BIND_MANAGER_ID=""
     # shellcheck source=/dev/null
     source "$1" || fatal_error "无法读取实例配置：$1"
 }
@@ -274,6 +278,7 @@ check_port_conflict() {
         [[ "$conf_name" == "$skip_name" ]] && continue
         local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
         local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+        local BIND_DATA_ID BIND_PLUGINS_ID BIND_MANAGER_ID
         load_instance_config "$conf"
         if [[ "$GAME_PORT" == "$port" || "$MANAGER_PORT" == "$port" ]]; then
             echo "$conf_name"
@@ -314,6 +319,7 @@ generate_compose() {
     local instances name
     local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
     local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+    local BIND_DATA_ID BIND_PLUGINS_ID BIND_MANAGER_ID
     instances=$(list_instance_names)
 
     if [[ -z "$instances" ]]; then
@@ -640,7 +646,9 @@ try_import_existing() {
         done
     done
 
+    # Compose 只能恢复绑定路径，不能证明目录由本脚本创建。
     local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+    local BIND_DATA_ID="" BIND_PLUGINS_ID="" BIND_MANAGER_ID=""
     for name in $instance_names; do
         local game_block manager_block
         game_block=$(_get_compose_block "$COMPOSE_FILE" "$name")
@@ -698,6 +706,7 @@ try_import_existing() {
 # 一键安装启动（首次快捷入口）
 quick_setup() {
     local BIND_MOUNT=false BIND_DATA_DIR="" BIND_PLUGINS_DIR="" BIND_MANAGER_DIR=""
+    local BIND_DATA_ID="" BIND_PLUGINS_ID="" BIND_MANAGER_ID=""
     clear
     print_banner
     print_section "一键安装启动"
@@ -826,6 +835,29 @@ read_bind_dir() {
     printf '%s' "$dir"
 }
 
+# 记录设备号、inode 和创建时间，避免目录被替换后误删。无法获取创建时间时不认领。
+bind_dir_id() {
+    local identity
+    identity=$(TZ=UTC0 stat -c '%d:%i:%w' -- "$1") || return 1
+    [[ -n "$identity" && "$identity" != *:- ]] || return 1
+    printf '%s' "$identity"
+}
+
+# 只有独立 mkdir 成功的默认叶目录可供以后清理。不要向空目录写标记，避免影响 Docker 初始化。
+prepare_bind_dir() {
+    local dir="$1" expected="$2"
+    if [[ "$dir" != "$expected" || -d "$dir" ]]; then
+        mkdir -p -- "$dir" || fatal_error "创建 bind 挂载目录失败。"
+        return
+    fi
+    if ! mkdir -p -- "${dir%/*}" || ! mkdir -- "$dir"; then
+        fatal_error "创建 bind 挂载目录失败。"
+    fi
+    if [[ "$(realpath -e -- "$dir")" == "$dir" ]]; then
+        bind_dir_id "$dir" || true
+    fi
+}
+
 # 添加新实例
 add_instance() {
     require_docker || return
@@ -903,12 +935,13 @@ add_instance() {
     echo ""
     echo -e "  ${YELLOW}⚠  高级选项：Bind 挂载模式${NC}"
     echo -e "  ${DIM}可分别指定游戏、插件库和面板数据的绝对路径。请为每个实例使用独立的面板目录。${NC}"
-    echo -e "  ${DIM}确认后创建缺少的目录，已有目录会直接复用。删除实例会保留绑定目录及其内容。${NC}"
+    echo -e "  ${DIM}确认后创建缺少的目录，已有目录会直接复用。删除实例默认保留绑定目录及其内容。${NC}"
     echo -e "  ${DIM}如无特殊需求（如独立数据盘），请直接回车跳过${NC}"
     local BIND_MOUNT=false BIND_DATA_DIR="" BIND_PLUGINS_DIR="" BIND_MANAGER_DIR=""
+    local BIND_DATA_ID="" BIND_PLUGINS_ID="" BIND_MANAGER_ID=""
+    local instance_root="${BASE_DIR}/instances/${name}"
     if confirm "是否启用 bind 挂载（不了解请选 N）" "n"; then
         BIND_MOUNT="true"
-        local instance_root="${BASE_DIR}/instances/${name}"
         BIND_DATA_DIR=$(read_bind_dir "游戏数据目录" "${instance_root}/game") || exit 1
         BIND_PLUGINS_DIR=$(read_bind_dir "插件库目录" "${instance_root}/plugins") || exit 1
         BIND_MANAGER_DIR=$(read_bind_dir "面板数据目录" "${instance_root}/manager") || exit 1
@@ -940,7 +973,9 @@ add_instance() {
 
     # ── 保存配置 ──
     if [[ "$BIND_MOUNT" == "true" ]]; then
-        mkdir -p -- "$BIND_DATA_DIR" "$BIND_PLUGINS_DIR" "$BIND_MANAGER_DIR" || fatal_error "创建 bind 挂载目录失败。"
+        BIND_DATA_ID=$(prepare_bind_dir "$BIND_DATA_DIR" "$instance_root/game") || exit 1
+        BIND_PLUGINS_ID=$(prepare_bind_dir "$BIND_PLUGINS_DIR" "$instance_root/plugins") || exit 1
+        BIND_MANAGER_ID=$(prepare_bind_dir "$BIND_MANAGER_DIR" "$instance_root/manager") || exit 1
     fi
     save_instance_config "$name"
     print_success "实例配置已保存"
@@ -998,6 +1033,7 @@ select_instance() {
     for name in $instances; do
         local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
         local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+        local BIND_DATA_ID BIND_PLUGINS_ID BIND_MANAGER_ID
         load_instance_config "${INSTANCE_DIR}/${name}.conf"
         print_menu_item "$i" "[${name}]" "游戏:${GAME_PORT} 面板:${MANAGER_PORT}" >&2
         instance_array+=("$name")
@@ -1181,6 +1217,7 @@ edit_instance() {
     # 加载当前配置到局部变量
     local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
     local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+    local BIND_DATA_ID BIND_PLUGINS_ID BIND_MANAGER_ID
     load_instance_config "${INSTANCE_DIR}/${target}.conf"
 
     while true; do
@@ -1232,51 +1269,237 @@ edit_instance() {
     done
 }
 
+# 两条规范路径相同或互为父子时，不能独立清理。
+paths_overlap() {
+    [[ "$1/" == "${2%/}/"* || "$2/" == "${1%/}/"* ]]
+}
+
+# 不依赖实例编号连续性，同时检查未启动的实例和其余 Docker 卷、容器。
+other_bind_paths() {
+    local conf item ids path
+    local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
+    local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+    local BIND_DATA_ID BIND_PLUGINS_ID BIND_MANAGER_ID
+    for conf in "$INSTANCE_DIR"/*.conf; do
+        [[ -e "$conf" || -L "$conf" ]] || continue
+        [[ -f "$conf" && ! -L "$conf" ]] || return 1
+        load_instance_config "$conf"
+        [[ "$BIND_MOUNT" == true ]] || continue
+        for path in "$BIND_DATA_DIR" "$BIND_PLUGINS_DIR" "$BIND_MANAGER_DIR"; do
+            [[ "$path" != *[[:cntrl:]]* ]] || return 1
+            [[ -z "$path" ]] || printf '%s\n' "$path"
+        done
+    done
+
+    ids=$(docker volume ls -q) || return 1
+    for item in $ids; do
+        docker volume inspect --format '{{with .Options}}{{with .device}}{{.}}{{end}}{{end}}' "$item" || return 1
+    done
+    ids=$(docker ps -aq) || return 1
+    for item in $ids; do
+        docker inspect --format '{{range .Mounts}}{{if .Source}}{{println .Source}}{{end}}{{end}}' --type container "$item" || return 1
+    done
+    return 0
+}
+
+bind_path_exclusive() {
+    local dir="$1" others="$2" path resolved
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        [[ "$path" == /* ]] || return 1
+        resolved=$(realpath -m -- "$path") || return 1
+        if paths_overlap "$dir" "$path" || paths_overlap "$dir" "$resolved"; then
+            return 1
+        fi
+    done <<< "$others"
+    return 0
+}
+
+read_mountinfo() {
+    cat /proc/self/mountinfo
+}
+
+# -xdev 无法识别同一文件系统内的 Bind。检查目录本身和子挂载，也检查被绑定到别处的源。
+bind_path_unmounted() {
+    local dir="$1" info id dev root point rest base="" filesystem="" source="" key
+    local -A roots=()
+    info=$(read_mountinfo) || return 1
+    while read -r id _ dev root point rest; do
+        [[ "$id" =~ ^[0-9]+$ && "$root" == /* && "$point" == /* && "$rest" == *" - "* ]] || return 1
+        printf -v root '%b' "$root"
+        printf -v point '%b' "$point"
+        [[ "$point/" != "$dir/"* ]] || return 1
+        roots["$dev/$id"]="$root"
+        if [[ "$dir/" == "${point%/}/"* && ${#point} -gt ${#base} ]]; then
+            base="$point"
+            filesystem="$dev/$id"
+            source="${root%/}${dir#"${point%/}"}"
+        fi
+    done <<< "$info"
+    [[ -n "$base" ]] || return 1
+    for key in "${!roots[@]}"; do
+        [[ "$key" != "$filesystem" && "${key%/*}" == "${filesystem%/*}" ]] || continue
+        if paths_overlap "$source" "${roots[$key]}"; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# 仅允许脚本创建的本实例默认叶目录。进入目录后重新核实身份，find 不跟随链接。
+clean_bind_dir() {
+    local dir="$1" expected="$2" identity="$3" others="$4"
+    if [[ -z "$identity" || "$dir" != "$expected" || ! -d "$dir" || -L "$dir" ||
+          "$(realpath -e -- "$dir")" != "$dir" || "$(bind_dir_id "$dir")" != "$identity" ]]; then
+        printf '  跳过清理（无法确认是本实例新建的原目录）: %s\n' "$dir"
+        return
+    fi
+    if ! bind_path_exclusive "$dir" "$others"; then
+        printf '  跳过清理（目录共享、路径重叠或无法核实独占性）: %s\n' "$dir"
+        return
+    fi
+    (
+        cd -P -- "$dir" || exit 2
+        [[ "$(pwd -P)" == "$dir" && "$(bind_dir_id .)" == "$identity" ]] || exit 2
+        bind_path_unmounted "$dir" || exit 2
+        find -P . -xdev -depth -mindepth 1 -delete || exit 1
+    )
+    case $? in
+        0) ;;
+        2) printf '  跳过清理（存在挂载或目录检查失败）: %s\n' "$dir"; return ;;
+        *) printf '  清理失败，目录内容可能只删除了一部分: %s\n' "$dir"; return ;;
+    esac
+    if [[ "$(realpath -e -- "$dir")" == "$dir" && "$(bind_dir_id "$dir")" == "$identity" ]] && rmdir -- "$dir"; then
+        printf '  已删除本地目录: %s\n' "$dir"
+    else
+        printf '  目录内容已清理，未能移除目录: %s\n' "$dir"
+    fi
+}
+
 # 删除实例
 remove_instance() {
     require_docker || return
-
     print_section "删除服务实例"
 
     local target
     target=$(select_instance "选择要删除的实例") || return
+    local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
+    local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+    local BIND_DATA_ID BIND_PLUGINS_ID BIND_MANAGER_ID
+    load_instance_config "${INSTANCE_DIR}/${target}.conf"
+
+    local labels=(游戏 插件 面板) leaves=(game plugins manager) suffixes=(data plugins manager-data)
+    local dirs=() identities=() i j cleanup=false
+    local volume_prefix="${PROJECT_NAME}_${target}"
+    if [[ "$BIND_MOUNT" == true && -n "$BIND_DATA_DIR$BIND_PLUGINS_DIR$BIND_MANAGER_DIR" ]]; then
+        dirs=("$BIND_DATA_DIR" "$BIND_PLUGINS_DIR" "$BIND_MANAGER_DIR")
+        identities=("$BIND_DATA_ID" "$BIND_PLUGINS_ID" "$BIND_MANAGER_ID")
+    fi
 
     echo ""
-    print_warn "即将删除实例 [${target}] 的容器、配置和数据卷。普通卷内的数据将无法恢复！"
-    print_warn "Bind 绑定的宿主机目录会保留。旧版仅绑定游戏和插件的实例仍会删除面板数据卷。"
-    echo ""
+    print_warn "即将删除实例 [${target}] 的容器、实例配置和 Docker 卷。普通卷内的数据将无法恢复！"
+    if (( ${#dirs[@]} )); then
+        print_info "以下为绑定的宿主机目录，默认保留本地目录及其内容："
+        for i in "${!dirs[@]}"; do
+            [[ -n "${dirs[i]}" ]] && printf '  %s目录: %s\n' "${labels[i]}" "${dirs[i]}"
+        done
+        [[ -n "$BIND_MANAGER_DIR" ]] || print_warn "面板数据使用普通卷，将随卷删除。"
+    fi
 
     if ! confirm "确认删除实例 [${target}]" "n"; then
         print_warn "已取消"
         return
     fi
 
-    cd "$BASE_DIR" || fatal_error "无法进入部署目录：${BASE_DIR}"
-
-    # 先直接停止并删除目标容器（不依赖 compose 文件，避免顺序问题）
-    print_info "正在停止并删除容器..."
-    docker stop "${target}" "${target}-manager" 2>/dev/null || true
-    docker rm -f "${target}" "${target}-manager" 2>/dev/null || true
-
-    # 删除配置并重新生成 compose
-    rm -f "${INSTANCE_DIR}/${target}.conf"
-    generate_compose
-
-    # 删除 volume（容器已清理，volume 可安全删除）
-    local volume_prefix="${PROJECT_NAME}_${target}"
-    print_info "正在删除数据卷..."
-    docker volume rm "${volume_prefix}-data" 2>/dev/null || true
-    docker volume rm "${volume_prefix}-plugins" 2>/dev/null || true
-    docker volume rm "${volume_prefix}-manager-data" 2>/dev/null || true
-
-    # 删除软链接
-    if [[ "$target" == "l4d2" ]]; then
-        rm -f "${BASE_DIR}/left4dead2"
-    else
-        rm -f "${BASE_DIR}/left4dead2-${target#l4d2-}"
+    if (( ${#dirs[@]} )); then
+        print_warn "仅可清理本脚本新建且能确认独占的默认目录，删除目录及其内容不可恢复。"
+        if confirm "同时删除列出的本地目录？" "n"; then
+            cleanup=true
+        fi
     fi
 
-    print_success "实例 [${target}] 已删除"
+    cd "$BASE_DIR" || fatal_error "无法进入部署目录：${BASE_DIR}"
+
+    # 允许重试未完成的删除，也能处理从未启动成功的实例。查询失败不等于资源不存在。
+    local containers volumes resource targets=() volume_names=()
+    if ! containers=$(docker ps -a --format '{{.Names}}') || ! volumes=$(docker volume ls --format '{{.Name}}'); then
+        print_error "无法核实容器和数据卷，已停止删除。"
+        return 1
+    fi
+    for resource in "$target" "${target}-manager"; do
+        if [[ $'\n'"$containers"$'\n' == *$'\n'"$resource"$'\n'* ]]; then
+            targets+=("$resource")
+        fi
+    done
+    for resource in "${suffixes[@]}"; do
+        if [[ $'\n'"$volumes"$'\n' == *$'\n'"${volume_prefix}-$resource"$'\n'* ]]; then
+            volume_names+=("${volume_prefix}-$resource")
+        fi
+    done
+    if (( ${#targets[@]} != 2 || ${#volume_names[@]} != 3 )); then
+        print_warn "部分资源已不存在，只删除剩余资源和配置，保留本地目录。"
+        cleanup=false
+    fi
+
+    # 释放卷之前核对真实挂载源。无法确认使用本机 Docker 时保留全部目录。
+    if [[ "$cleanup" == true ]]; then
+        local endpoint device
+        endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}') || endpoint=""
+        if [[ "$endpoint" != unix:///* || "${DOCKER_HOST:-$endpoint}" != "$endpoint" ]]; then
+            print_warn "无法确认使用本机 Docker，跳过本地目录清理。"
+            cleanup=false
+        else
+            for i in "${!dirs[@]}"; do
+                [[ -n "${identities[i]}" && -n "${dirs[i]}" ]] || continue
+                device=$(docker volume inspect --format '{{if eq .Driver "local"}}{{with .Options}}{{if and (eq .type "none") (eq .o "bind")}}{{.device}}{{end}}{{end}}{{end}}' \
+                    "${volume_prefix}-${suffixes[i]}") || device=""
+                [[ "$device" == "${dirs[i]}" ]] || identities[i]=""
+            done
+        fi
+    fi
+
+    if (( ${#targets[@]} )); then
+        print_info "正在停止并删除容器..."
+        if ! docker stop "${targets[@]}" || ! docker rm -f "${targets[@]}"; then
+            print_error "容器释放失败，已停止删除，保留实例配置和本地目录。"
+            return 1
+        fi
+    fi
+
+    print_info "正在删除数据卷..."
+    for resource in "${volume_names[@]}"; do
+        if ! docker volume rm "$resource"; then
+            print_error "数据卷 ${resource} 删除失败，保留实例配置和全部本地目录。"
+            return 1
+        fi
+    done
+
+    rm -f "${INSTANCE_DIR}/${target}.conf" || fatal_error "删除实例配置失败，已保留本地目录。"
+    generate_compose
+    local link="${BASE_DIR}/left4dead2"
+    [[ "$target" == l4d2 ]] || link="${BASE_DIR}/left4dead2-${target#l4d2-}"
+    if [[ -L "$link" ]]; then
+        rm -f "$link" || print_warn "未能移除实例软链接。"
+    fi
+    print_success "实例 [${target}] 已删除（容器、配置及 Docker 卷）"
+
+    if [[ "$cleanup" == true ]]; then
+        local other_paths others
+        if ! other_paths=$(other_bind_paths); then
+            print_warn "无法核实其他实例、卷或容器的占用情况，已保留全部本地目录。"
+            return
+        fi
+        for i in "${!dirs[@]}"; do
+            [[ -n "${dirs[i]}" ]] || continue
+            others="$other_paths"
+            for j in "${!dirs[@]}"; do
+                [[ "$i" == "$j" ]] || others+=$'\n'"${dirs[j]}"
+            done
+            clean_bind_dir "${dirs[i]}" "$BASE_DIR/instances/$target/${leaves[i]}" "${identities[i]}" "$others"
+        done
+    elif (( ${#dirs[@]} )); then
+        print_info "已保留全部绑定的本地目录。"
+    fi
 }
 
 # 显示所有实例状态
@@ -1296,6 +1519,7 @@ show_instances() {
     for name in $instances; do
         local GAME_PORT MANAGER_PORT ADMIN_PASSWORD RCON_PASSWORD TICK VAC
         local BIND_MOUNT BIND_DATA_DIR BIND_PLUGINS_DIR BIND_MANAGER_DIR
+        local BIND_DATA_ID BIND_PLUGINS_ID BIND_MANAGER_ID
         load_instance_config "${INSTANCE_DIR}/${name}.conf"
 
         # 容器状态
