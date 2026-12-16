@@ -6,7 +6,7 @@
 set -o pipefail
 
 # ─── 常量 ───
-readonly SCRIPT_VERSION="1.2.0"
+readonly SCRIPT_VERSION="1.2.1"
 readonly BASE_DIR="/data/l4d2"
 readonly CONFIG_DIR="${BASE_DIR}/.config"
 readonly INSTANCE_DIR="${CONFIG_DIR}/instances"
@@ -824,13 +824,17 @@ quick_setup() {
 }
 
 # local 驱动需要宿主机绝对路径。路径按原文读取，不展开变量或反斜杠。
-read_bind_dir() {
-    local dir
-    dir=$(read_input "$1" "$2") || exit 1
+read_bind_root() {
+    local dir resolved
+    dir=$(read_input "实例数据根目录" "$1") || exit 1
     dir=${dir%$'\r'}
-    dir=${dir:-$2}
-    if [[ "$dir" != /* || "$dir" == *[[:cntrl:]]* ]]; then
-        fatal_error "$1 需要不含控制字符的绝对路径。"
+    dir=${dir:-$1}
+    while [[ "$dir" == */ ]]; do
+        dir=${dir%/}
+    done
+    if [[ "$dir" != /* || "$dir" == *[[:cntrl:]]* ]] ||
+        ! resolved=$(realpath -m -- "$dir") || [[ "$resolved" == / ]]; then
+        fatal_error "实例数据根目录需要不含控制字符的绝对路径，不能使用系统根目录 /。"
     fi
     printf '%s' "$dir"
 }
@@ -934,17 +938,18 @@ add_instance() {
     # ── 5. 具名卷 bind 模式 ──
     echo ""
     echo -e "  ${YELLOW}⚠  高级选项：Bind 挂载模式${NC}"
-    echo -e "  ${DIM}可分别指定游戏、插件库和面板数据的绝对路径。请为每个实例使用独立的面板目录。${NC}"
+    echo -e "  ${DIM}请为每个实例指定独立的根目录（绝对路径），脚本会在其下使用 game、plugins 和 manager 三个子目录。${NC}"
     echo -e "  ${DIM}确认后创建缺少的目录，已有目录会直接复用。删除实例默认保留绑定目录及其内容。${NC}"
     echo -e "  ${DIM}如无特殊需求（如独立数据盘），请直接回车跳过${NC}"
     local BIND_MOUNT=false BIND_DATA_DIR="" BIND_PLUGINS_DIR="" BIND_MANAGER_DIR=""
     local BIND_DATA_ID="" BIND_PLUGINS_ID="" BIND_MANAGER_ID=""
-    local instance_root="${BASE_DIR}/instances/${name}"
+    local default_root="${BASE_DIR}/instances/${name}" instance_root
     if confirm "是否启用 bind 挂载（不了解请选 N）" "n"; then
         BIND_MOUNT="true"
-        BIND_DATA_DIR=$(read_bind_dir "游戏数据目录" "${instance_root}/game") || exit 1
-        BIND_PLUGINS_DIR=$(read_bind_dir "插件库目录" "${instance_root}/plugins") || exit 1
-        BIND_MANAGER_DIR=$(read_bind_dir "面板数据目录" "${instance_root}/manager") || exit 1
+        instance_root=$(read_bind_root "$default_root") || exit 1
+        BIND_DATA_DIR="$instance_root/game"
+        BIND_PLUGINS_DIR="$instance_root/plugins"
+        BIND_MANAGER_DIR="$instance_root/manager"
     fi
 
     # ── 6. 自动生成 RCON 密码 ──
@@ -973,9 +978,9 @@ add_instance() {
 
     # ── 保存配置 ──
     if [[ "$BIND_MOUNT" == "true" ]]; then
-        BIND_DATA_ID=$(prepare_bind_dir "$BIND_DATA_DIR" "$instance_root/game") || exit 1
-        BIND_PLUGINS_ID=$(prepare_bind_dir "$BIND_PLUGINS_DIR" "$instance_root/plugins") || exit 1
-        BIND_MANAGER_ID=$(prepare_bind_dir "$BIND_MANAGER_DIR" "$instance_root/manager") || exit 1
+        BIND_DATA_ID=$(prepare_bind_dir "$BIND_DATA_DIR" "$default_root/game") || exit 1
+        BIND_PLUGINS_ID=$(prepare_bind_dir "$BIND_PLUGINS_DIR" "$default_root/plugins") || exit 1
+        BIND_MANAGER_ID=$(prepare_bind_dir "$BIND_MANAGER_DIR" "$default_root/manager") || exit 1
     fi
     save_instance_config "$name"
     print_success "实例配置已保存"

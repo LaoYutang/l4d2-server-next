@@ -240,8 +240,8 @@ services:
   }
 }
 
-test('script version is 1.2.0', () => {
-  assert.match(source, /^readonly SCRIPT_VERSION="1\.2\.0"$/m);
+test('script version is 1.2.1', () => {
+  assert.match(source, /^readonly SCRIPT_VERSION="1\.2\.1"$/m);
 });
 
 for (const [label, input, defaultValue, accepted] of [
@@ -357,10 +357,20 @@ test('add instance also stops on Docker failure', () => {
 });
 
 // Start in the instance menu. Accept the suggested ports and tick rate, decline VAC.
-const addInstance = (paths, confirm = 'y') => '1\nTEST_ONLY\nTEST_ONLY\n\n\n\nn\n' +
-  (paths ? 'y\n' + paths.join('\n') + '\n' : 'n\n') + confirm + '\n\n';
-const defaults = ['', '', ''];
+const addInstance = (root, confirm = 'y') => '1\nTEST_ONLY\nTEST_ONLY\n\n\n\nn\n' +
+  (root === undefined ? 'n\n' : 'y\n' + root + '\n') + confirm + '\n\n';
+const defaultRoot = '';
 const dirs = ['game', 'plugins', 'manager'];
+
+function legacyBindConfig(base, name, [game, plugins, manager]) {
+  const folder = path.join(base, '.config', 'instances');
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, name + '.conf'),
+    'GAME_PORT=27025\nMANAGER_PORT=27030\nADMIN_PASSWORD=TEST_ADMIN\nRCON_PASSWORD=TEST_RCON\n' +
+    'TICK=60\nVAC=true\nBIND_MOUNT=true\nBIND_DATA_DIR=' + quote(shellPath(base) + '/' + game) +
+    '\nBIND_PLUGINS_DIR=' + quote(shellPath(base) + '/' + plugins) +
+    '\nBIND_MANAGER_DIR=' + quote(shellPath(base) + '/' + manager) + '\n');
+}
 
 function assertVolumes(compose, name, devices) {
   for (const [i, suffix] of ['data', 'plugins', 'manager-data'].entries()) {
@@ -374,7 +384,7 @@ function assertVolumes(compose, name, devices) {
 test('instance menu creates three separate bind directories per instance', () => {
   const names = ['l4d2', 'l4d2-1'];
   const result = run({
-    input: '3\n' + addInstance(defaults).repeat(2) + '0\n0\n',
+    input: '3\n' + addInstance(defaultRoot).repeat(2) + '0\n0\n',
     inspect(base) {
       for (const name of names) {
         for (const dir of dirs) assert.ok(fs.statSync(path.join(base, 'instances', name, dir)).isDirectory());
@@ -390,14 +400,19 @@ test('instance menu creates three separate bind directories per instance', () =>
   }
 });
 
-test('custom bind paths survive config reload and Compose-only import', () => {
+test('one custom root creates three children and survives config reload and Compose-only import', () => {
+  const folder = "game's # $HOME";
   const result = run({
-    input: base => '3\n' + addInstance([base + '/my game', base + '/add # ons', base + "/admin's $HOME"]) + '0\n0\n'
+    input: base => '3\n' + addInstance(base + '/' + folder + '///') + '0\n0\n',
+    inspect(base) {
+      for (const dir of dirs) assert.ok(fs.statSync(path.join(base, folder, dir)).isDirectory());
+      assert.ok(!fs.existsSync(path.join(base, 'instances')));
+    }
   });
   assert.equal(result.status, 0, result.stderr);
-  const devices = [
-    result.base + '/my game', result.base + '/add # ons', result.base + "/admin''s $$HOME"
-  ];
+  assert.equal(result.deployCalls, 1);
+  assert.equal(result.config.match(/^BIND_\w+_ID=''$/gm)?.length, 3);
+  const devices = dirs.map(dir => result.base + "/game''s # $$HOME/" + dir);
   assertVolumes(result.compose, 'l4d2', devices);
   const imported = run({
     input: '0\n',
@@ -409,6 +424,18 @@ test('custom bind paths survive config reload and Compose-only import', () => {
   assert.equal(imported.status, 0, imported.stderr);
   assert.equal(imported.deployCalls, 0);
   assertVolumes(imported.compose, 'l4d2', devices);
+});
+
+test('editing an existing three-directory bind preserves independently configured paths', () => {
+  const locations = ['old/game files', 'shared # plugins', 'another disk/panel'];
+  const result = run({
+    fixture(base) { legacyBindConfig(base, 'l4d2', locations); },
+    input: '3\n2\n1\ns\ny\n\n\n0\n0\n',
+    inspect(base) { assert.ok(!fs.existsSync(path.join(base, 'instances'))); }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.deployCalls, 1);
+  assertVolumes(result.compose, 'l4d2', locations.map(dir => result.base + '/' + dir));
 });
 
 for (const edit of [false, true]) {
@@ -423,7 +450,7 @@ for (const edit of [false, true]) {
         fs.writeFileSync(path.join(folder, 'l4d2-2.conf'), settings + 'GAME_PORT=27035\nMANAGER_PORT=27040\n');
       },
       entry: 'BIND_MANAGER_DIR="$BASE_DIR/stale"\nmain',
-      input: '3\n' + addInstance(defaults) + (edit ? '2\n2\ns\ny\n\n\n' : '') + '0\n0\n',
+      input: '3\n' + addInstance(defaultRoot) + (edit ? '2\n2\ns\ny\n\n\n' : '') + '0\n0\n',
       inspect(base) {
         const saved = fs.readFileSync(path.join(base, '.config', 'instances', 'l4d2-1.conf'), 'utf8');
         if (edit) assert.match(saved, /^BIND_MANAGER_DIR=''$/m);
@@ -447,7 +474,7 @@ test('declining bind keeps three ordinary volumes', () => {
 
 test('cancelling creation leaves no bind directories or config', () => {
   const result = run({
-    input: '3\n' + addInstance(defaults, 'n') + '0\n0\n',
+    input: '3\n' + addInstance(defaultRoot, 'n') + '0\n0\n',
     inspect(base) { assert.ok(!fs.existsSync(path.join(base, 'instances'))); }
   });
   assert.equal(result.status, 0, result.stderr);
@@ -455,13 +482,15 @@ test('cancelling creation leaves no bind directories or config', () => {
   assert.equal(result.deployCalls, 0);
 });
 
-test('relative manager directory stops before creating directories or deploying', () => {
-  const result = run({ input: '3\n' + addInstance(['', '', './manager']) });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /面板数据目录.*绝对路径/);
-  assert.equal(result.configExists, false);
-  assert.equal(result.deployCalls, 0);
-});
+for (const root of ['./server', '///']) {
+  test('invalid instance root stops before creating directories or deploying: ' + root, () => {
+    const result = run({ input: '3\n' + addInstance(root) });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /实例数据根目录.*绝对路径/);
+    assert.equal(result.configExists, false);
+    assert.equal(result.deployCalls, 0);
+  });
+}
 
 test('a newline in a saved bind path cannot truncate existing Compose', () => {
   const result = run({
@@ -502,7 +531,7 @@ test('adding then deleting an instance keeps bind contents and removes the same 
         fs.writeFileSync(file, 'keep');
       }
     },
-    input: '3\n' + addInstance(defaults) + '3\n1\ny\n\n\n0\n0\n',
+    input: '3\n' + addInstance(defaultRoot) + '3\n1\ny\n\n\n0\n0\n',
     inspect(base) {
       for (const file of files(base)) assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
     }
@@ -517,7 +546,7 @@ test('adding then deleting an instance keeps bind contents and removes the same 
   ]);
 });
 
-const addAndSelectRemoval = '3\n' + addInstance(defaults) + '3\n1\n';
+const addAndSelectRemoval = '3\n' + addInstance(defaultRoot) + '3\n1\n';
 const confirmRemoval = (cleanup = 'y') => 'y\n' + cleanup + '\n\n0\n0\n';
 const inspectKept = kept => base => {
   for (const dir of dirs) {
@@ -580,25 +609,47 @@ test('legacy two-directory binds are listed and retained without ownership recor
   assert.doesNotMatch(result.stdout, /面板目录:/);
 });
 
-test('cleanup skips pre-existing defaults and custom paths', () => {
+test('cleanup preserves the default root, unrelated files and pre-existing children', () => {
   const result = run({
-    fixture(base) { fs.mkdirSync(path.join(base, 'instances', 'l4d2', 'game'), { recursive: true }); },
-    input: base => '3\n' + addInstance(['', base + '/custom folder', '']) + '3\n1\n' + confirmRemoval(),
+    fixture(base) {
+      const root = path.join(base, 'instances', 'l4d2');
+      fs.mkdirSync(path.join(root, 'game'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'notes.txt'), 'keep');
+    },
+    input: addAndSelectRemoval + confirmRemoval(),
     inspect(base) {
       inspectKept(['game'])(base);
-      assert.ok(fs.statSync(path.join(base, 'custom folder')).isDirectory());
+      assert.equal(fs.readFileSync(path.join(base, 'instances', 'l4d2', 'notes.txt'), 'utf8'), 'keep');
     }
   });
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.configExists, false);
+});
+
+test('cleanup preserves a custom root, its three children and unrelated files', () => {
+  const result = run({
+    fixture(base) {
+      const root = path.join(base, 'custom folder');
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(path.join(root, 'notes.txt'), 'keep');
+    },
+    input: base => '3\n' + addInstance(base + '/custom folder/') + '3\n1\n' + confirmRemoval(),
+    inspect(base) {
+      const root = path.join(base, 'custom folder');
+      for (const dir of dirs) assert.ok(fs.statSync(path.join(root, dir)).isDirectory());
+      assert.equal(fs.readFileSync(path.join(root, 'notes.txt'), 'utf8'), 'keep');
+    }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.configExists, false);
 });
 
 test('cleanup skips shared and overlapping binds of other instances', () => {
   const result = run({
-    input(base) {
-      const root = base + '/instances/l4d2';
-      return '3\n' + addInstance(defaults) + addInstance([root + '/game', root + '/plugins/sub', '']) +
-        '3\n1\n' + confirmRemoval();
+    fixture(base) {
+      legacyBindConfig(base, 'l4d2-1', ['instances/l4d2/game', 'instances/l4d2/plugins/sub', 'old panel']);
     },
+    input: addAndSelectRemoval + confirmRemoval(),
     inspect: inspectKept(['game', 'plugins'])
   });
   assert.equal(result.status, 0, result.stderr);
@@ -642,7 +693,7 @@ test('failed Docker inventory cannot be treated as missing resources', () => {
 });
 
 test('bind directory failure stops before saving or deploying', () => {
-  const result = run({ failure: 'bind', input: '3\n' + addInstance(defaults) });
+  const result = run({ failure: 'bind', input: '3\n' + addInstance(defaultRoot) });
   assert.equal(result.status, 1);
   assert.equal(result.deployCalls, 0);
   assert.equal(result.configExists, false);
