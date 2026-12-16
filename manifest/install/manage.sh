@@ -1367,17 +1367,17 @@ bind_path_unmounted() {
     return 0
 }
 
-# 仅允许脚本创建的本实例默认叶目录。进入目录后重新核实身份，find 不跟随链接。
+# 仅在实际移除默认叶目录后返回成功。进入目录后重新核实身份，find 不跟随链接。
 clean_bind_dir() {
     local dir="$1" expected="$2" identity="$3" others="$4"
     if [[ -z "$identity" || "$dir" != "$expected" || ! -d "$dir" || -L "$dir" ||
           "$(realpath -e -- "$dir")" != "$dir" || "$(bind_dir_id "$dir")" != "$identity" ]]; then
         printf '  跳过清理（无法确认是本实例新建的原目录）: %s\n' "$dir"
-        return
+        return 1
     fi
     if ! bind_path_exclusive "$dir" "$others"; then
         printf '  跳过清理（目录共享、路径重叠或无法核实独占性）: %s\n' "$dir"
-        return
+        return 1
     fi
     (
         cd -P -- "$dir" || exit 2
@@ -1391,14 +1391,30 @@ clean_bind_dir() {
     )
     case $? in
         0) ;;
-        2) printf '  跳过清理（无法进入目录或目录身份发生变化）: %s\n' "$dir"; return ;;
-        3) return 0 ;;
-        *) printf '  清理失败，目录内容可能只删除了一部分: %s\n' "$dir"; return ;;
+        2) printf '  跳过清理（无法进入目录或目录身份发生变化）: %s\n' "$dir"; return 1 ;;
+        3) return 1 ;;
+        *) printf '  清理失败，目录内容可能只删除了一部分: %s\n' "$dir"; return 1 ;;
     esac
     if [[ "$(realpath -e -- "$dir")" == "$dir" && "$(bind_dir_id "$dir")" == "$identity" ]] && rmdir -- "$dir"; then
         printf '  已删除本地目录: %s\n' "$dir"
     else
         printf '  目录内容已清理，未能移除目录: %s\n' "$dir"
+        return 1
+    fi
+}
+
+# 只尝试移除本实例这一层空目录。不能递归，也不能向上清理 instances/。
+remove_empty_bind_root() {
+    local dir="$1" identity="$2" others="$3" reason
+    if [[ -z "$identity" || ! -d "$dir" || -L "$dir" || "$(realpath -e -- "$dir")" != "$dir" ||
+          "$(bind_dir_id "$dir")" != "$identity" ]] || ! bind_path_exclusive "$dir" "$others"; then
+        printf '  保留实例根目录（无法确认目录身份或独占性）: %s\n' "$dir"
+    elif ! reason=$(bind_path_unmounted "$dir"); then
+        printf '  保留实例根目录（%s）: %s\n' "${reason:-无法核实挂载表}" "$dir"
+    elif rmdir -- "$dir" 2>/dev/null; then
+        printf '  已删除空的实例根目录: %s\n' "$dir"
+    else
+        printf '  保留实例根目录（目录非空或无法移除）: %s\n' "$dir"
     fi
 }
 
@@ -1439,6 +1455,7 @@ remove_instance() {
 
     if (( ${#dirs[@]} )); then
         print_warn "仅可清理本脚本新建且能确认独占的默认目录，删除目录及其内容不可恢复。"
+        print_info "三个子目录全部删除后，若默认实例根目录为空，也会一并移除。"
         if confirm "同时删除列出的本地目录？" "n"; then
             cleanup=true
         fi
@@ -1510,10 +1527,13 @@ remove_instance() {
     print_success "实例 [${target}] 已删除（容器、配置及 Docker 卷）"
 
     if [[ "$cleanup" == true ]]; then
-        local other_paths others
+        local other_paths others default_root="$BASE_DIR/instances/$target" root_id="" removed=0
         if ! other_paths=$(other_bind_paths); then
             print_warn "无法核实其他实例、卷或容器的占用情况，已保留全部本地目录。"
             return
+        fi
+        if [[ "${dirs[0]}" == "$default_root/game" && -d "$default_root" && ! -L "$default_root" ]]; then
+            root_id=$(bind_dir_id "$default_root") || root_id=""
         fi
         for i in "${!dirs[@]}"; do
             [[ -n "${dirs[i]}" ]] || continue
@@ -1521,8 +1541,13 @@ remove_instance() {
             for j in "${!dirs[@]}"; do
                 [[ "$i" == "$j" ]] || others+=$'\n'"${dirs[j]}"
             done
-            clean_bind_dir "${dirs[i]}" "$BASE_DIR/instances/$target/${leaves[i]}" "${identities[i]}" "$others"
+            if clean_bind_dir "${dirs[i]}" "$default_root/${leaves[i]}" "${identities[i]}" "$others"; then
+                ((removed+=1))
+            fi
         done
+        if (( removed == 3 )); then
+            remove_empty_bind_root "$default_root" "$root_id" "$other_paths"
+        fi
     elif (( ${#dirs[@]} )); then
         print_info "已保留全部绑定的本地目录。"
     fi
