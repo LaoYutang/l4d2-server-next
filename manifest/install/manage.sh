@@ -6,7 +6,7 @@
 set -o pipefail
 
 # ─── 常量 ───
-readonly SCRIPT_VERSION="1.2.1"
+readonly SCRIPT_VERSION="1.2.2"
 readonly BASE_DIR="/data/l4d2"
 readonly CONFIG_DIR="${BASE_DIR}/.config"
 readonly INSTANCE_DIR="${CONFIG_DIR}/instances"
@@ -1325,15 +1325,30 @@ read_mountinfo() {
 }
 
 # -xdev 无法识别同一文件系统内的 Bind。检查目录本身和子挂载，也检查被绑定到别处的源。
+# 校验失败时输出原因，调用方保留目录。
 bind_path_unmounted() {
     local dir="$1" info id dev root point rest base="" filesystem="" source="" key
     local -A roots=()
-    info=$(read_mountinfo) || return 1
+    info=$(read_mountinfo) || { printf '无法读取挂载表'; return 1; }
     while read -r id _ dev root point rest; do
-        [[ "$id" =~ ^[0-9]+$ && "$root" == /* && "$point" == /* && "$rest" == *" - "* ]] || return 1
-        printf -v root '%b' "$root"
+        [[ "$id" =~ ^[0-9]+$ && "$dev" =~ ^[0-9]+:[0-9]+$ && "$point" == /* && "$rest" == *" - "* ]] || return 1
         printf -v point '%b' "$point"
-        [[ "$point/" != "$dir/"* ]] || return 1
+        if [[ "$point/" == "$dir/"* ]]; then
+            printf '目录内存在挂载点 %q' "$point"
+            return 1
+        fi
+
+        # Docker 的网络命名空间等 nsfs 挂载以 net:[编号] 表示根，并非文件路径。
+        # 先核实挂载点与目标无关，才能跳过这类记录的源路径比较。
+        if [[ "$root" != /* ]]; then
+            if [[ "${rest#* - }" == "nsfs "* && "$root" =~ ^(net|mnt|ipc|pid|uts|user|cgroup|time):\[[0-9]+\]$ ]] &&
+                ! paths_overlap "$dir" "$point"; then
+                continue
+            fi
+            printf '无法识别挂载记录 %s 的根路径' "$id"
+            return 1
+        fi
+        printf -v root '%b' "$root"
         roots["$dev/$id"]="$root"
         if [[ "$dir/" == "${point%/}/"* && ${#point} -gt ${#base} ]]; then
             base="$point"
@@ -1345,6 +1360,7 @@ bind_path_unmounted() {
     for key in "${!roots[@]}"; do
         [[ "$key" != "$filesystem" && "${key%/*}" == "${filesystem%/*}" ]] || continue
         if paths_overlap "$source" "${roots[$key]}"; then
+            printf '与其他挂载的源路径重叠 %q' "${roots[$key]}"
             return 1
         fi
     done
@@ -1366,12 +1382,17 @@ clean_bind_dir() {
     (
         cd -P -- "$dir" || exit 2
         [[ "$(pwd -P)" == "$dir" && "$(bind_dir_id .)" == "$identity" ]] || exit 2
-        bind_path_unmounted "$dir" || exit 2
+        local reason
+        if ! reason=$(bind_path_unmounted "$dir"); then
+            printf '  跳过清理（%s）: %s\n' "${reason:-无法核实挂载表}" "$dir"
+            exit 3
+        fi
         find -P . -xdev -depth -mindepth 1 -delete || exit 1
     )
     case $? in
         0) ;;
-        2) printf '  跳过清理（存在挂载或目录检查失败）: %s\n' "$dir"; return ;;
+        2) printf '  跳过清理（无法进入目录或目录身份发生变化）: %s\n' "$dir"; return ;;
+        3) return 0 ;;
         *) printf '  清理失败，目录内容可能只删除了一部分: %s\n' "$dir"; return ;;
     esac
     if [[ "$(realpath -e -- "$dir")" == "$dir" && "$(bind_dir_id "$dir")" == "$identity" ]] && rmdir -- "$dir"; then
