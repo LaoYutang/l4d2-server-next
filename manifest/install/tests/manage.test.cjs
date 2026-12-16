@@ -98,6 +98,17 @@ read_mountinfo() {
         printf '2 1 8:1 /other %s/game/sub rw - ext4 /dev/mock rw\n' "$BASE_DIR/instances/l4d2"
     elif [[ "$TEST_FAILURE" == mounted_source ]]; then
         printf '2 1 8:1 %s/manager /elsewhere rw - ext4 /dev/mock rw\n' "$BASE_DIR/instances/l4d2"
+    elif [[ "$TEST_FAILURE" == docker_netns ]]; then
+        printf '2 1 0:4 net:[4026532498] /run/docker/netns/ab01 rw shared:23 - nsfs nsfs rw\n'
+        printf '3 1 8:1 %s/game /var/lib/docker/volumes/l4d2_l4d2-1-data/_data rw - ext4 /dev/mock rw\n' "$BASE_DIR/instances/l4d2-1"
+    elif [[ "$TEST_FAILURE" == nested_netns ]]; then
+        printf '2 1 0:4 net:[4026532498] %s/game/netns rw - nsfs nsfs rw\n' "$BASE_DIR/instances/l4d2"
+    elif [[ "$TEST_FAILURE" == invalid_root ]]; then
+        printf '2 1 8:1 net:[4026532498] /elsewhere rw - ext4 /dev/mock rw\n'
+    elif [[ "$TEST_FAILURE" == malformed_netns ]]; then
+        printf '2 1 0:4 net:[invalid] /run/docker/netns/ab01 rw - nsfs nsfs rw\n'
+    elif [[ "$TEST_FAILURE" == unreadable_mounts ]]; then
+        return 1
     fi
 }
 docker() {
@@ -240,8 +251,8 @@ services:
   }
 }
 
-test('script version is 1.2.1', () => {
-  assert.match(source, /^readonly SCRIPT_VERSION="1\.2\.1"$/m);
+test('script version is 1.2.2', () => {
+  assert.match(source, /^readonly SCRIPT_VERSION="1\.2\.2"$/m);
 });
 
 for (const [label, input, defaultValue, accepted] of [
@@ -657,14 +668,34 @@ test('cleanup skips shared and overlapping binds of other instances', () => {
   assert.match(result.compose, /l4d2-1-manager-data:/);
 });
 
-for (const [failure, kept] of [
-  ['in_use', ['game', 'plugins']], ['mounted', ['game']], ['replaced', ['plugins']], ['unknown', dirs],
-  ['alias', ['game']], ['mounted_source', ['manager']], ['mismatch', ['manager']]
+test('removing the first of two instances tolerates unrelated Docker netns mounts', () => {
+  const result = run({
+    failure: 'docker_netns',
+    input: '3\n' + addInstance(defaultRoot).repeat(2) + '3\n1\n' + confirmRemoval(),
+    inspect(base) {
+      inspectKept([])(base);
+      for (const dir of dirs) {
+        assert.ok(fs.statSync(path.join(base, 'instances', 'l4d2-1', dir)).isDirectory());
+      }
+    }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.configExists, false);
+  assert.equal(result.stdout.match(/已删除本地目录/g)?.length, 3, result.stdout.slice(-700));
+  assertVolumes(result.compose, 'l4d2-1', dirs.map(dir => result.base + '/instances/l4d2-1/' + dir));
+});
+
+for (const [failure, kept, reason] of [
+  ['in_use', ['game', 'plugins']], ['mounted', ['game'], /目录内存在挂载点/], ['replaced', ['plugins']], ['unknown', dirs],
+  ['alias', ['game']], ['mounted_source', ['manager'], /与其他挂载的源路径重叠/], ['mismatch', ['manager']],
+  ['nested_netns', ['game'], /目录内存在挂载点/], ['invalid_root', dirs, /无法识别挂载记录/],
+  ['malformed_netns', dirs, /无法识别挂载记录/], ['unreadable_mounts', dirs, /无法读取挂载表/]
 ]) {
   test('cleanup skips protected paths: ' + failure, () => {
     const result = run({ failure, input: addAndSelectRemoval + confirmRemoval(), inspect: inspectKept(kept) });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.configExists, false);
+    if (reason) assert.match(result.stdout, reason);
   });
 }
 
