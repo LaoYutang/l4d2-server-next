@@ -2,7 +2,7 @@
 sv_consistency 0
 
 // Remove the player limit.
-sv_setmax 32
+sv_setmax 31
 
 // Network settings.
 sm_cvar fps_max "0"
