@@ -349,11 +349,11 @@
 
     <!-- Status Stats - Compact Grid -->
     <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
-      <div>
-        <a-tooltip :title="status?.Hostname?.value || 'Unknown'">
+      <a-tooltip :title="status?.Hostname?.value || 'Unknown'">
+        <div class="group self-start">
           <a-card
             hoverable
-            class="!cursor-default shadow-sm rounded-xl border-t-4 border-t-indigo-500 transition-all duration-300 hover:-translate-y-1 dark:bg-gray-800 dark:border-gray-700"
+            class="!cursor-default shadow-sm rounded-xl border-t-4 border-t-indigo-500 !transition-all !duration-300 group-hover:-translate-y-1 dark:bg-gray-800 dark:border-gray-700"
             :bodyStyle="{ padding: '16px' }"
           >
             <div class="flex flex-col w-full">
@@ -366,14 +366,14 @@
               </div>
             </div>
           </a-card>
-        </a-tooltip>
-      </div>
+        </div>
+      </a-tooltip>
 
-      <div>
-        <a-tooltip :title="status?.Map?.value || 'Unknown'">
+      <a-tooltip :title="status?.Map?.value || 'Unknown'">
+        <div class="group self-start">
           <a-card
             hoverable
-            class="!cursor-default shadow-sm rounded-xl border-t-4 border-t-pink-500 transition-all duration-300 hover:-translate-y-1 dark:bg-gray-800 dark:border-gray-700"
+            class="!cursor-default shadow-sm rounded-xl border-t-4 border-t-pink-500 !transition-all !duration-300 group-hover:-translate-y-1 dark:bg-gray-800 dark:border-gray-700"
             :bodyStyle="{ padding: '16px' }"
           >
             <div class="flex flex-col w-full">
@@ -386,48 +386,52 @@
               </div>
             </div>
           </a-card>
-        </a-tooltip>
-      </div>
+        </div>
+      </a-tooltip>
 
       <!-- Difficulty Card -->
-      <a-card
-        hoverable
-        class="!cursor-default shadow-sm rounded-xl border-t-4 border-t-blue-500 transition-all duration-300 hover:-translate-y-1 dark:bg-gray-800 dark:border-gray-700"
-        :bodyStyle="{ padding: '16px', display: 'flex', alignItems: 'center' }"
-      >
-        <a-statistic
-          title="游戏难度"
-          :value="status?.Difficulty?.value || 'Unknown'"
-          class="w-full"
-          :value-style="{
-            fontWeight: '700',
-            fontSize: '1.125rem',
-            lineHeight: '1.5rem',
-          }"
+      <div class="group">
+        <a-card
+          hoverable
+          class="h-full !cursor-default shadow-sm rounded-xl border-t-4 border-t-blue-500 !transition-all !duration-300 group-hover:-translate-y-1 dark:bg-gray-800 dark:border-gray-700"
+          :bodyStyle="{ padding: '16px', display: 'flex', alignItems: 'center' }"
         >
-          <template #prefix><DashboardOutlined class="text-blue-400 mr-2" /></template>
-        </a-statistic>
-      </a-card>
+          <a-statistic
+            title="游戏难度"
+            :value="status?.Difficulty?.value || 'Unknown'"
+            class="w-full"
+            :value-style="{
+              fontWeight: '700',
+              fontSize: '1.125rem',
+              lineHeight: '1.5rem',
+            }"
+          >
+            <template #prefix><DashboardOutlined class="text-blue-400 mr-2" /></template>
+          </a-statistic>
+        </a-card>
+      </div>
 
       <!-- Game Mode Card -->
-      <a-card
-        hoverable
-        class="!cursor-default shadow-sm rounded-xl border-t-4 border-t-green-500 transition-all duration-300 hover:-translate-y-1 dark:bg-gray-800 dark:border-gray-700"
-        :bodyStyle="{ padding: '16px', display: 'flex', alignItems: 'center' }"
-      >
-        <a-statistic
-          title="游戏模式"
-          :value="status?.GameMode?.value || 'Unknown'"
-          class="w-full"
-          :value-style="{
-            fontWeight: '700',
-            fontSize: '1.125rem',
-            lineHeight: '1.5rem',
-          }"
+      <div class="group">
+        <a-card
+          hoverable
+          class="h-full !cursor-default shadow-sm rounded-xl border-t-4 border-t-green-500 !transition-all !duration-300 group-hover:-translate-y-1 dark:bg-gray-800 dark:border-gray-700"
+          :bodyStyle="{ padding: '16px', display: 'flex', alignItems: 'center' }"
         >
-          <template #prefix><ThunderboltOutlined class="text-green-400 mr-2" /></template>
-        </a-statistic>
-      </a-card>
+          <a-statistic
+            title="游戏模式"
+            :value="status?.GameMode?.value || 'Unknown'"
+            class="w-full"
+            :value-style="{
+              fontWeight: '700',
+              fontSize: '1.125rem',
+              lineHeight: '1.5rem',
+            }"
+          >
+            <template #prefix><ThunderboltOutlined class="text-green-400 mr-2" /></template>
+          </a-statistic>
+        </a-card>
+      </div>
     </div>
 
     <!-- Player List Section -->
