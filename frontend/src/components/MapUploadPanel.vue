@@ -1,6 +1,6 @@
 <script setup lang="ts">
-  import { onBeforeUnmount, ref } from 'vue';
-  import { message } from 'ant-design-vue';
+  import { onBeforeUnmount, reactive, ref } from 'vue';
+  import { message, Upload } from 'ant-design-vue';
   import {
     CloseCircleOutlined,
     ExclamationCircleOutlined,
@@ -19,7 +19,8 @@
   import MapImportRejectionDetails from './MapImportRejectionDetails.vue';
   import { formatBytes, formatPercent } from '../utils/format';
 
-  type MapUploadPhase = 'initializing' | 'uploading' | 'processing';
+  const MAX_CONCURRENT_UPLOADS = 3;
+  type MapUploadPhase = 'queued' | 'initializing' | 'uploading' | 'processing' | 'done' | 'error';
 
   interface MapUploadFailure {
     stage: MapUploadPhase;
@@ -27,33 +28,38 @@
     violations?: MapImportViolation[];
   }
 
+  interface UploadTask {
+    file: File & { uid: string };
+    phase: MapUploadPhase;
+    percent: number;
+    speed?: string;
+    uploadId?: string;
+    controller?: AbortController;
+    failure?: MapUploadFailure;
+  }
+
   const emit = defineEmits<{
     uploaded: [filename: string];
   }>();
 
-  const fileList = ref<any[]>([]);
-  const uploadSpeeds = ref<Record<string, string>>({});
-  const uploadStates = ref<Record<string, { uploadId: string }>>({});
-  const uploadControllers = ref<Record<string, AbortController>>({});
-  const uploadPercents = ref<Record<string, number>>({});
-  const uploadPhases = ref<Record<string, MapUploadPhase>>({});
-  const uploadFailures = ref<Record<string, MapUploadFailure>>({});
+  const uploads = ref<UploadTask[]>([]);
+  // Set 按加入顺序迭代，续传排到队尾，取消时只移除对应任务。
+  const pending = new Set<UploadTask>();
+  const transferring = new Set<UploadTask>();
 
   // 磁盘使用率超过限制时的二次确认状态。只有管理员会走到这里：
   // 后端在 507 响应里用 can_force 标明当前角色能否确认。
   const diskConfirmOpen = ref(false);
-  const diskConfirmFileName = ref('');
-  const diskConfirmFileSize = ref(0);
+  const diskConfirmFile = ref<File | null>(null);
   const diskConfirmInfo = ref<DiskLimitInfo | null>(null);
   let resolveDiskConfirm: ((confirmed: boolean) => void) | null = null;
 
-  const askDiskConfirm = (fileName: string, fileSize: number, info: DiskLimitInfo) => {
+  const askDiskConfirm = (file: File, info: DiskLimitInfo) => {
     // 同一时刻只处理一个超限确认，避免多个弹窗互相覆盖待决状态
     if (resolveDiskConfirm) return Promise.resolve(false);
 
     return new Promise<boolean>((resolve) => {
-      diskConfirmFileName.value = fileName;
-      diskConfirmFileSize.value = fileSize;
+      diskConfirmFile.value = file;
       diskConfirmInfo.value = info;
       resolveDiskConfirm = resolve;
       diskConfirmOpen.value = true;
@@ -62,13 +68,11 @@
 
   const settleDiskConfirm = (confirmed: boolean) => {
     diskConfirmOpen.value = false;
+    diskConfirmFile.value = null;
     const resolve = resolveDiskConfirm;
     resolveDiskConfirm = null;
     resolve?.(confirmed);
   };
-
-  // 组件卸载时结束待决确认，避免上传流程挂起
-  onBeforeUnmount(() => settleDiskConfirm(false));
 
   const normalizeUploadErrorMessage = (error: unknown, fallback: string) => {
     const messageText =
@@ -95,318 +99,174 @@
   const getUploadFailureTooltip = (failure?: MapUploadFailure) =>
     failure ? `${getUploadFailureTitle(failure.stage)}：${failure.message}` : '上传失败';
 
-  const getTrackedUploadPhase = (fileName: string, fallback: MapUploadPhase): MapUploadPhase =>
-    uploadPhases.value[fileName] || fallback;
-
-  const customRequest = async (options: any) => {
-    const { file, onSuccess, onError, onProgress } = options;
-    const fileName = file.name;
-    const previousState = uploadStates.value[fileName];
-
-    if (uploadPhases.value[fileName] === 'processing') {
-      const error = new Error('同名文件正在服务端处理中，请等待完成后再上传');
-      message.warning(`${fileName} 上传失败：${error.message}`);
-      onError(error);
-      if (file.uid !== undefined) {
-        fileList.value = fileList.value.filter((item: any) => item.uid !== file.uid);
-      }
-      return;
+  function startPendingUploads() {
+    for (const task of pending) {
+      if (transferring.size >= MAX_CONCURRENT_UPLOADS) break;
+      pending.delete(task);
+      transferring.add(task);
+      void runUpload(task);
     }
+  }
 
-    const existingController = uploadControllers.value[fileName];
-    if (existingController) {
-      existingController.abort();
-      if (uploadControllers.value[fileName] === existingController) {
-        delete uploadControllers.value[fileName];
-      }
+  function releaseSlot(task: UploadTask) {
+    // 服务端合并不占传输名额。后续成功、失败或取消也只释放一次。
+    if (transferring.delete(task)) startPendingUploads();
+  }
+
+  function enqueueFile(file: UploadTask['file']) {
+    const previous = uploads.value.find((task) => task.file.name === file.name);
+    if (previous?.phase === 'processing') {
+      message.warning(`${file.name} 上传失败：同名文件正在服务端处理中，请等待完成后再上传`);
+      return Upload.LIST_IGNORE;
     }
-    if (previousState) {
-      delete uploadStates.value[fileName];
-      try {
-        await api.cancelUpload(previousState.uploadId);
-      } catch (e: any) {
-        message.warning(`清理 ${fileName} 的上一次上传失败，将由服务器定时清理: ${e.message}`);
-      }
-    }
+    if (previous) removeUpload(previous);
 
-    if (file.uid !== undefined) {
-      fileList.value = fileList.value.filter(
-        (item: any) => item.uid === file.uid || item.name !== fileName
-      );
-    }
+    const task = reactive<UploadTask>({ file, phase: 'queued', percent: 0 });
+    uploads.value.push(task);
+    pending.add(task);
+    startPendingUploads();
+    // 由面板统一管理队列和进度，避免 Ant Upload 再发请求或重建列表。
+    return Upload.LIST_IGNORE;
+  }
 
-    const controller = new AbortController();
-    uploadControllers.value[fileName] = controller;
-    let currentUploadId = '';
-    let currentStage: MapUploadPhase = 'initializing';
-    const isCurrentUpload = () => uploadControllers.value[fileName] === controller;
+  function resumeUpload(task: UploadTask) {
+    if (task.phase !== 'error' || !task.uploadId || !uploads.value.includes(task)) return;
+    task.phase = 'queued';
+    task.failure = undefined;
+    pending.add(task);
+    startPendingUploads();
+  }
 
-    uploadPhases.value[fileName] = currentStage;
-    delete uploadFailures.value[fileName];
-    delete uploadSpeeds.value[fileName];
-    delete uploadPercents.value[fileName];
-
-    try {
-      let force = false;
-      for (;;) {
-        try {
-          const result = await api.uploadMap(
-            file,
-            (event: MapUploadProgressEvent) => {
-              if (!isCurrentUpload()) return;
-              currentStage = event.phase;
-              uploadPhases.value[fileName] = event.phase;
-              uploadPercents.value[fileName] = event.percent;
-              if (event.phase === 'uploading') {
-                uploadSpeeds.value[fileName] = event.speed;
-              } else {
-                delete uploadSpeeds.value[fileName];
-              }
-              onProgress({ percent: event.percent });
-            },
-            controller.signal,
-            (uploadId: string) => {
-              if (!isCurrentUpload()) return;
-              currentUploadId = uploadId;
-              currentStage = 'uploading';
-              uploadPhases.value[fileName] = currentStage;
-              uploadStates.value[fileName] = { uploadId };
-            },
-            { force }
-          );
-
-          if (!isCurrentUpload()) {
-            onError(new Error('上传任务已被新的同名上传替换'));
-            return;
-          }
-
-          delete uploadSpeeds.value[fileName];
-          delete uploadControllers.value[fileName];
-          if (result.success) {
-            if (uploadStates.value[fileName]?.uploadId === currentUploadId) {
-              delete uploadStates.value[fileName];
-            }
-            delete uploadPhases.value[fileName];
-            delete uploadFailures.value[fileName];
-            delete uploadPercents.value[fileName];
-            message.success(`${fileName} 上传成功`);
-            onSuccess('Ok');
-            emit('uploaded', fileName);
-          } else {
-            const errorMessage = normalizeUploadErrorMessage(result.error, '分片上传失败');
-            uploadStates.value[fileName] = { uploadId: result.uploadId };
-            uploadPhases.value[fileName] = 'uploading';
-            uploadFailures.value[fileName] = { stage: 'uploading', message: errorMessage };
-            const currentPercent = uploadPercents.value[fileName] || file.percent || 0;
-            message.warning(`${fileName} 上传中断：${errorMessage}；可点击继续上传恢复`);
-            onProgress({ percent: currentPercent });
-            onError(new Error(errorMessage));
-          }
-          return;
-        } catch (uploadFailure: unknown) {
-          const uploadError =
-            uploadFailure instanceof Error
-              ? uploadFailure
-              : new Error(normalizeUploadErrorMessage(uploadFailure, '上传失败'));
-
-          // 使用率超过限制且后端允许确认（仅管理员）：确认后带上 force 重试一次。
-          // 预判空间不足（disk_space_insufficient）永远不会进入这里。
-          if (
-            !force &&
-            uploadError instanceof DiskLimitError &&
-            uploadError.info.code === 'disk_usage_exceeded' &&
-            uploadError.info.can_force &&
-            isCurrentUpload()
-          ) {
-            const confirmed = await askDiskConfirm(fileName, file.size, uploadError.info);
-            if (confirmed && isCurrentUpload() && !controller.signal.aborted) {
-              force = true;
-              currentStage = 'initializing';
-              uploadPhases.value[fileName] = currentStage;
-              continue;
-            }
-          }
-
-          throw uploadError;
-        }
-      }
-    } catch (error: unknown) {
-      const uploadError =
-        error instanceof Error
-          ? error
-          : new Error(normalizeUploadErrorMessage(error, '上传失败'));
-      if (!isCurrentUpload()) {
-        onError(uploadError);
-        return;
-      }
-
-      delete uploadSpeeds.value[fileName];
-      delete uploadControllers.value[fileName];
-      const currentPercent = uploadPercents.value[fileName] || file.percent || 0;
-      const errorMessage = normalizeUploadErrorMessage(uploadError, '上传失败');
-      if (controller.signal.aborted || errorMessage === '上传已取消') {
-        if (uploadStates.value[fileName]?.uploadId === currentUploadId) {
-          delete uploadStates.value[fileName];
-        }
-        delete uploadPhases.value[fileName];
-        delete uploadFailures.value[fileName];
-        delete uploadPercents.value[fileName];
-        onProgress({ percent: currentPercent });
-        onError(uploadError);
-        return;
-      }
-      if (uploadStates.value[fileName]?.uploadId === currentUploadId) {
-        delete uploadStates.value[fileName];
-      }
-      uploadPhases.value[fileName] = currentStage;
-      uploadFailures.value[fileName] = {
-        stage: currentStage,
-        message: errorMessage,
-        violations: uploadError instanceof MapImportRejectedError ? uploadError.violations : undefined,
-      };
-      message.error(`${fileName} ${getUploadFailureTitle(currentStage)}：${errorMessage}`);
-      onProgress({ percent: currentPercent });
-      onError(uploadError);
-    }
-  };
-
-  const resumeUpload = async (fileItem: any) => {
-    const fileName = fileItem.name;
-    const state = uploadStates.value[fileName];
-    if (!state) return;
-
-    const targetFile = fileList.value.find((file: any) => file.uid === fileItem.uid);
-    const currentPercent = targetFile?.percent || 0;
-    if (targetFile) {
-      targetFile.status = 'uploading';
-    }
-
-    const controller = new AbortController();
-    uploadControllers.value[fileName] = controller;
-    let currentStage: MapUploadPhase = 'uploading';
-    const isCurrentUpload = () => uploadControllers.value[fileName] === controller;
-
-    uploadPhases.value[fileName] = currentStage;
-    delete uploadFailures.value[fileName];
-    delete uploadSpeeds.value[fileName];
-
-    try {
-      const fileObject = fileItem.originFileObj || fileItem;
-      await api.resumeUpload(
-        state.uploadId,
-        fileObject,
-        (event: MapUploadProgressEvent) => {
-          if (!isCurrentUpload()) return;
-          currentStage = event.phase;
-          uploadPhases.value[fileName] = event.phase;
-          uploadPercents.value[fileName] = event.percent;
-          if (event.phase === 'uploading') {
-            uploadSpeeds.value[fileName] = event.speed;
-          } else {
-            delete uploadSpeeds.value[fileName];
-          }
-          if (targetFile) {
-            targetFile.percent = event.percent;
-          }
+  async function uploadNewFile(
+    task: UploadTask,
+    onProgress: (event: MapUploadProgressEvent) => void,
+    signal: AbortSignal
+  ) {
+    const { file } = task;
+    const send = (force: boolean) =>
+      api.uploadMap(
+        file,
+        onProgress,
+        signal,
+        (uploadId) => {
+          if (signal.aborted) return;
+          task.uploadId = uploadId;
+          task.phase = 'uploading';
         },
-        controller.signal
+        { force }
       );
 
-      if (!isCurrentUpload()) {
-        if (targetFile) targetFile.status = 'error';
-        return;
+    try {
+      return await send(false);
+    } catch (error) {
+      // 仅在服务端允许管理员确认时重试一次，预判空间不足时不能强制上传。
+      if (
+        !signal.aborted &&
+        error instanceof DiskLimitError &&
+        error.info.code === 'disk_usage_exceeded' &&
+        error.info.can_force &&
+        (await askDiskConfirm(file, error.info)) &&
+        !signal.aborted
+      ) {
+        return send(true);
       }
-
-      delete uploadSpeeds.value[fileName];
-      delete uploadStates.value[fileName];
-      delete uploadControllers.value[fileName];
-      delete uploadPercents.value[fileName];
-      delete uploadPhases.value[fileName];
-      delete uploadFailures.value[fileName];
-      message.success(`${fileName} 上传成功`);
-      if (targetFile) {
-        targetFile.status = 'done';
-        targetFile.percent = 100;
-      }
-      emit('uploaded', fileName);
-    } catch (error: unknown) {
-      if (!isCurrentUpload()) {
-        if (targetFile) targetFile.status = 'error';
-        return;
-      }
-
-      delete uploadSpeeds.value[fileName];
-      delete uploadControllers.value[fileName];
-      const failedPercent = uploadPercents.value[fileName] || currentPercent;
-      const errorMessage = normalizeUploadErrorMessage(error, '续传失败');
-      if (controller.signal.aborted || errorMessage === '上传已取消') {
-        if (targetFile) {
-          targetFile.status = 'error';
-          targetFile.percent = failedPercent;
-        }
-        return;
-      }
-      const failureStage = getTrackedUploadPhase(fileName, currentStage);
-      if (failureStage === 'processing' && uploadStates.value[fileName]?.uploadId === state.uploadId) {
-        delete uploadStates.value[fileName];
-      }
-      uploadPhases.value[fileName] = failureStage;
-      uploadFailures.value[fileName] = {
-        stage: failureStage,
-        message: errorMessage,
-        violations: error instanceof MapImportRejectedError ? error.violations : undefined,
-      };
-      message.error(`${fileName} ${getUploadFailureTitle(failureStage)}：${errorMessage}`);
-      if (targetFile) {
-        targetFile.status = 'error';
-        targetFile.percent = failedPercent;
-      }
+      throw error;
     }
-  };
+  }
 
-  const removeUploadFile = async (uid: string) => {
-    const file = fileList.value.find((item: any) => item.uid === uid);
-    if (!file) return;
-    const state = uploadStates.value[file.name];
+  function failUpload(task: UploadTask, error: unknown, canResume: boolean) {
+    const stage = task.phase;
+    const text = normalizeUploadErrorMessage(error, canResume ? '续传失败' : '上传失败');
+    if (!canResume || stage === 'processing') task.uploadId = undefined;
+    task.failure = {
+      stage,
+      message: text,
+      violations: error instanceof MapImportRejectedError ? error.violations : undefined,
+    };
+    task.phase = 'error';
+    const detail = `${task.file.name} ${getUploadFailureTitle(stage)}：${text}`;
+    if (task.uploadId) message.warning(`${detail}；可点击继续上传恢复`);
+    else message.error(detail);
+  }
 
-    if (file.status === 'uploading' && uploadPhases.value[file.name] === 'processing') {
+  async function runUpload(task: UploadTask) {
+    const { file, uploadId } = task;
+    const controller = new AbortController();
+    task.controller = controller;
+    task.phase = uploadId ? 'uploading' : 'initializing';
+    const isCurrent = () => task.controller === controller && !controller.signal.aborted;
+    const onProgress = (event: MapUploadProgressEvent) => {
+      if (!isCurrent()) return;
+      task.phase = event.phase;
+      task.percent = event.percent;
+      task.speed = event.phase === 'uploading' ? event.speed : undefined;
+      if (event.phase === 'processing') releaseSlot(task);
+    };
+
+    try {
+      const result = uploadId
+        ? await api.resumeUpload(uploadId, file, onProgress, controller.signal)
+        : await uploadNewFile(task, onProgress, controller.signal);
+      if (!isCurrent()) return;
+      if (result && !result.success) {
+        task.uploadId = result.uploadId;
+        failUpload(task, result.error, true);
+        return;
+      }
+
+      task.phase = 'done';
+      task.percent = 100;
+      task.uploadId = undefined;
+      message.success(`${file.name} 上传成功`);
+      emit('uploaded', file.name);
+    } catch (error) {
+      if (isCurrent()) failUpload(task, error, !!uploadId);
+    } finally {
+      task.speed = undefined;
+      task.controller = undefined;
+      releaseSlot(task);
+    }
+  }
+
+  function cancelTransfer(task: UploadTask) {
+    pending.delete(task);
+    task.controller?.abort();
+    if (task.phase === 'processing') return;
+    if (task.uploadId) {
+      void api.cancelUpload(task.uploadId).catch((error) => {
+        message.warning(`清理 ${task.file.name} 的上传临时文件失败，将由服务器定时清理: ${error.message}`);
+      });
+    }
+    if (diskConfirmFile.value === task.file) settleDiskConfirm(false);
+    releaseSlot(task);
+  }
+
+  function removeUpload(task: UploadTask) {
+    if (task.phase === 'processing') {
       message.info('服务端正在处理该文件，暂时无法取消');
       return;
     }
+    const index = uploads.value.indexOf(task);
+    if (index < 0) return;
+    uploads.value.splice(index, 1);
+    cancelTransfer(task);
+  }
 
-    const controller = uploadControllers.value[file.name];
-    if (controller) {
-      controller.abort();
-      if (uploadControllers.value[file.name] === controller) {
-        delete uploadControllers.value[file.name];
-      }
+  onBeforeUnmount(() => {
+    pending.clear();
+    for (const task of uploads.value) {
+      if (task.controller || task.phase === 'queued') cancelTransfer(task);
     }
-
-    delete uploadStates.value[file.name];
-    delete uploadSpeeds.value[file.name];
-    delete uploadPercents.value[file.name];
-    delete uploadPhases.value[file.name];
-    delete uploadFailures.value[file.name];
-
-    fileList.value = fileList.value.filter((item: any) => item.uid !== uid);
-
-    if (state) {
-      try {
-        await api.cancelUpload(state.uploadId);
-      } catch (e: any) {
-        message.warning(`清理 ${file.name} 的上传临时文件失败，将由服务器定时清理: ${e.message}`);
-      }
-    }
-  };
+    settleDiskConfirm(false);
+  });
 </script>
 
 <template>
   <div class="space-y-4">
     <a-upload-dragger
-      v-model:fileList="fileList"
       name="file"
       :multiple="true"
-      :customRequest="customRequest"
+      :before-upload="enqueueFile"
       :showUploadList="false"
       accept=".vpk,.zip,.rar,.7z"
     >
@@ -414,89 +274,86 @@
         <InboxOutlined />
       </p>
       <p class="ant-upload-text">点击或拖拽上传地图文件</p>
-      <p class="ant-upload-hint">支持 .vpk, .zip, .rar, .7z 格式</p>
+      <p class="ant-upload-hint">
+        支持 .vpk, .zip, .rar, .7z 格式，同时最多上传 {{ MAX_CONCURRENT_UPLOADS }} 个文件，其余按顺序排队
+      </p>
     </a-upload-dragger>
 
-    <div v-if="fileList.length > 0" class="space-y-2 mt-4">
+    <div v-if="uploads.length > 0" class="space-y-2 mt-4">
       <div
-        v-for="file in fileList"
-        :key="file.uid"
+        v-for="task in uploads"
+        :key="task.file.uid"
         class="flex flex-col gap-1 p-2 rounded border border-gray-200 dark:border-gray-700"
       >
         <div class="flex items-center justify-between">
           <div class="flex flex-1 items-center gap-2 min-w-0">
-            <span class="text-sm truncate" :title="file.name">{{ file.name }}</span>
+            <span class="text-sm truncate" :title="task.file.name">{{ task.file.name }}</span>
             <span
-              v-if="file.status === 'uploading' && uploadPhases[file.name] === 'processing'"
+              v-if="task.phase === 'queued'"
+              class="text-xs text-gray-500 whitespace-nowrap"
+            >
+              排队中
+            </span>
+            <span
+              v-else-if="task.phase === 'processing'"
               class="flex items-center gap-1 text-xs text-blue-500 whitespace-nowrap"
             >
               <LoadingOutlined spin />
               服务端处理中
             </span>
             <span
-              v-else-if="file.status === 'uploading' && uploadSpeeds[file.name]"
+              v-else-if="task.phase === 'uploading' && task.speed"
               class="text-xs text-gray-500 whitespace-nowrap"
             >
-              {{ uploadSpeeds[file.name] }}
+              {{ task.speed }}
             </span>
             <a-tooltip
-              v-if="file.status === 'error' && uploadFailures[file.name]"
-              :title="getUploadFailureTooltip(uploadFailures[file.name])"
+              v-if="task.failure"
+              :title="getUploadFailureTooltip(task.failure)"
             >
               <span
                 class="inline-block max-w-[240px] truncate align-bottom text-xs text-red-500 md:max-w-[420px]"
               >
-                {{ getUploadFailureLabel(uploadFailures[file.name]) }}
+                {{ getUploadFailureLabel(task.failure) }}
               </span>
             </a-tooltip>
-            <span v-else-if="file.status === 'error'" class="text-xs text-red-500 whitespace-nowrap">
-              上传失败
-            </span>
           </div>
           <a-space>
             <a-button
-              v-if="file.status === 'error' && uploadStates[file.name]"
+              v-if="task.phase === 'error' && task.uploadId"
               type="text"
               size="small"
               class="!flex !items-center"
-              @click="resumeUpload(file)"
+              @click="resumeUpload(task)"
             >
               <template #icon><PlayCircleOutlined /></template>
               继续上传
             </a-button>
             <a-button
-              v-if="file.status === 'uploading' && uploadPhases[file.name] !== 'processing'"
+              v-if="task.phase !== 'processing'"
               type="text"
               size="small"
               danger
-              @click="removeUploadFile(file.uid)"
+              @click="removeUpload(task)"
             >
-              取消
-            </a-button>
-            <a-button
-              v-else-if="file.status !== 'uploading'"
-              type="text"
-              size="small"
-              danger
-              @click="removeUploadFile(file.uid)"
-            >
-              <template #icon><CloseCircleOutlined /></template>
+              <CloseCircleOutlined v-if="task.phase === 'done' || task.phase === 'error'" />
+              <template v-else>取消</template>
             </a-button>
           </a-space>
         </div>
         <MapImportRejectionDetails
-          v-if="file.status === 'error' && uploadFailures[file.name]?.violations?.length"
-          :violations="uploadFailures[file.name]?.violations || []"
+          v-if="task.failure?.violations?.length"
+          :violations="task.failure.violations"
         />
         <a-progress
-          v-if="file.status === 'uploading' || file.status === 'done' || file.status === 'error'"
-          :percent="Number((uploadPercents[file.name] || file.percent || 0).toFixed(1))"
+          v-if="task.phase !== 'queued'"
+          :percent="Number(task.percent.toFixed(1))"
           size="small"
           :show-info="false"
           :status="
-            file.status === 'error'
+            task.phase === 'error'
               ? 'exception'
-              : file.status === 'done'
+              : task.phase === 'done'
                 ? 'success'
                 : 'active'
           "
@@ -515,7 +372,7 @@
       @ok="settleDiskConfirm(true)"
       @cancel="settleDiskConfirm(false)"
     >
-      <div v-if="diskConfirmInfo" class="space-y-3">
+      <div v-if="diskConfirmInfo && diskConfirmFile" class="space-y-3">
         <div class="flex items-start gap-2 text-sm text-gray-600 dark:text-gray-400">
           <ExclamationCircleOutlined class="mt-0.5 shrink-0 text-amber-500" />
           <span>
@@ -544,8 +401,8 @@
           </div>
           <div class="flex items-center justify-between gap-3 text-sm">
             <span class="shrink-0 text-gray-500 dark:text-gray-400">本次文件</span>
-            <span class="min-w-0 truncate font-medium text-gray-800 dark:text-gray-100" :title="diskConfirmFileName">
-              {{ diskConfirmFileName }}（{{ formatBytes(diskConfirmFileSize) }}）
+            <span class="min-w-0 truncate font-medium text-gray-800 dark:text-gray-100" :title="diskConfirmFile.name">
+              {{ diskConfirmFile.name }}（{{ formatBytes(diskConfirmFile.size) }}）
             </span>
           </div>
         </div>

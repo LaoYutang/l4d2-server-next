@@ -1872,6 +1872,7 @@ class ApiService {
     const statusResponse = await this.post('/upload/status', { uploadId });
     if (!statusResponse.ok) throw new Error(await this.readErrorMessage(statusResponse));
     const { uploadedChunks: serverChunks } = await statusResponse.json();
+    if (signal?.aborted) throw new Error('上传已取消');
 
     const uploadedSet = new Set(serverChunks);
     const pendingIndices: number[] = [];
