@@ -218,16 +218,18 @@
 <template>
   <a-modal
     :open="open"
-    :title="`配置插件: ${pluginName}`"
     width="min(800px, 95vw)"
     centered
-    :body-style="{ maxHeight: 'min(70dvh, calc(100dvh - 11rem))', overflowY: 'auto' }"
     :footer="authStore.isAdmin ? undefined : null"
     :closable="footerOperation === null"
     :keyboard="footerOperation === null"
     :mask-closable="footerOperation === null"
     @cancel="handleCancel"
   >
+    <template #title>
+      <div class="me-8 truncate" :title="pluginName">配置插件: {{ pluginName }}</div>
+    </template>
+
     <div v-if="loading" class="flex justify-center py-8">
       <a-spin />
     </div>
@@ -237,11 +239,11 @@
     >
       该插件没有找到可配置的文件，请确保插件已启用且生成了配置文件。
     </div>
-    <div v-else>
+    <div v-else class="flex flex-col gap-4" style="max-height: min(70dvh, calc(100dvh - 11rem))">
       <a-input
         v-model:value="searchKeyword"
         allow-clear
-        class="mb-4"
+        class="shrink-0"
         placeholder="筛选变量名或注释"
         aria-label="筛选插件配置项"
       >
@@ -256,6 +258,7 @@
       <a-collapse
         v-else
         v-model:activeKey="activeKey"
+        class="min-h-0 overflow-y-auto overscroll-contain"
         accordion
       >
         <a-collapse-panel
