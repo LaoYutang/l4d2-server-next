@@ -8,6 +8,7 @@ Web 面板的“上传插件”功能只接受 `.zip` 文件。ZIP 内部必须�
 
 ```text
 MyPlugin.zip
+├── LICENSE
 ├── README.md
 └── left4dead2/
     ├── addons/sourcemod/plugins/my_plugin.smx
@@ -70,10 +71,14 @@ Demo.zip
 
 插件根目录可以放 `.md` 说明文件，推荐命名为 `README.md` 或 `readme.md`。面板会把它作为插件详情显示；如果存在多个 `.md` 文件，会优先使用 `README.md`。
 
+## 许可证
+
+每个插件可以在 `left4dead2/` 旁放一个名为 `LICENSE` 的普通文件。多插件包中应放在各自的插件目录内，例如 `PluginA/LICENSE`。从商店下载、手动上传和导出时都会保留该文件。启用时只部署 `left4dead2/` 内的内容，根目录的许可证和说明文档留在插件库中。
+
 ## 注意事项
 
 - 不要在 ZIP 根目录放 `readme.txt` 等零散文件。
-- 单插件 ZIP 根目录只放 `left4dead2/` 和可选 `.md` 说明文件。
+- 单插件 ZIP 根目录只放 `left4dead2/`、可选的 `.md` 说明文件和 `LICENSE`。
 - 多插件 ZIP 根目录只放插件文件夹。
 - 单插件 ZIP 不要再套一层插件名目录，除非你要使用多插件 ZIP 格式。
 - 插件名称不能和现有插件重复。

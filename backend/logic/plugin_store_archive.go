@@ -68,7 +68,7 @@ func extractStorePackage(ctx context.Context, file io.ReaderAt, size int64, dest
 			}
 			continue
 		}
-		if !inGame && !isPluginRootMarkdown(rel) {
+		if !inGame && !isPluginRootDocument(rel, mode) {
 			return fmt.Errorf("无效的插件路径: %s", rel)
 		}
 		if entry.UncompressedSize64 > maxStoreExpanded-expanded {

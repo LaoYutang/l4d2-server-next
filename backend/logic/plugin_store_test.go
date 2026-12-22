@@ -122,6 +122,7 @@ func TestStoreSourcesAndRedirects(t *testing.T) {
 		strings.Replace(pkg.ReadmeURL, s.repo, "evil/repo", 1),
 		strings.Replace(pkg.ReadmeURL, strings.Repeat("a", 40), "master", 1),
 		strings.Replace(pkg.ReadmeURL, "/plugins/", "/elsewhere/", 1),
+		strings.Replace(pkg.ReadmeURL, "README.md", "LICENSE", 1),
 		"https://127.0.0.1/README.md",
 	} {
 		p := pkg
@@ -272,7 +273,7 @@ func awaitStoreTask(t *testing.T, name string) StorePluginDownloadProgress {
 func TestStorePackageInstall(t *testing.T) {
 	for _, scenario := range []string{"retry", "cancel", "digest", "short", "overflow", "archive", "collision"} {
 		t.Run(scenario, func(t *testing.T) {
-			data := makeStoreZip(t, "README.md", "left4dead2/addons/sourcemod/plugins/test.smx", "__MACOSX/ignored")
+			data := makeStoreZip(t, "LICENSE", "README.md", "left4dead2/addons/sourcemod/plugins/test.smx", "__MACOSX/ignored")
 			if scenario == "archive" {
 				data = makeStoreZip(t, "left4dead2/test.cfg", "other/left4dead2/a")
 			}
@@ -344,6 +345,9 @@ func TestStorePackageInstall(t *testing.T) {
 				state := mustPluginState(t)
 				if state.Sources[pkg.Name] != "store" || len(state.Enabled) != 0 || state.metadata(pkg.Name).Type != "sm" {
 					t.Fatal("incorrect registration")
+				}
+				if got := string(mustReadPluginFile(t, filepath.Join(dest, "LICENSE"))); got != "contents" {
+					t.Fatalf("stored LICENSE = %q", got)
 				}
 				return
 			}
