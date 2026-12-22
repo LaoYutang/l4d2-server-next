@@ -209,6 +209,7 @@ func UploadPlugin(file io.ReaderAt, size int64, filename string) error {
 	var validFiles []*zip.File
 	// Map to store decoded names to avoid re-decoding
 	decodedNames := make(map[*zip.File]string)
+	seenLicenses := make(map[string]bool)
 
 	for _, f := range zipReader.File {
 		decodedName := decodeZipName(f.Name)
@@ -224,6 +225,14 @@ func UploadPlugin(file io.ReaderAt, size int64, filename string) error {
 		if f.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("插件 ZIP 不支持符号链接")
 		}
+		// Check LICENSE and PluginName/LICENSE before extracting any plugin.
+		if _, child, _ := strings.Cut(decodedName, "/"); decodedName == "LICENSE" || child == "LICENSE" {
+			key := strings.ToLower(decodedName)
+			if seenLicenses[key] {
+				return fmt.Errorf("插件 ZIP 路径重复: %s", decodedName)
+			}
+			seenLicenses[key] = true
+		}
 		decodedNames[f] = decodedName
 		validFiles = append(validFiles, f)
 	}
@@ -232,7 +241,7 @@ func UploadPlugin(file io.ReaderAt, size int64, filename string) error {
 		return fmt.Errorf("empty zip file or only junk files")
 	}
 
-	// Case A: Single plugin (Root is left4dead2, with optional markdown docs)
+	// Case A: Single plugin with optional root documents.
 	isSinglePlugin := true
 	hasSinglePluginRoot := false
 	for _, f := range validFiles {
@@ -241,13 +250,11 @@ func UploadPlugin(file io.ReaderAt, size int64, filename string) error {
 			hasSinglePluginRoot = true
 			continue
 		}
-		if isPluginRootMarkdown(name) {
+		if isPluginRootDocument(name, f.Mode()) {
 			continue
 		}
-		if !strings.HasPrefix(name, "left4dead2/") {
-			isSinglePlugin = false
-			break
-		}
+		isSinglePlugin = false
+		break
 	}
 	if !hasSinglePluginRoot {
 		isSinglePlugin = false
@@ -298,7 +305,7 @@ func UploadPlugin(file io.ReaderAt, size int64, filename string) error {
 		if err := validatePluginName(rootDir); err != nil {
 			return err
 		}
-		// Strict check: every file must be inside rootDir/left4dead2/ or be a markdown doc in the plugin root.
+		// Each plugin has its own game directory and optional root documents.
 		expectedPrefix := rootDir + "/left4dead2/"
 
 		for _, f := range files {
@@ -314,10 +321,10 @@ func UploadPlugin(file io.ReaderAt, size int64, filename string) error {
 				if name == rootDir || name == rootDir+"/" {
 					continue
 				}
-				if strings.HasPrefix(name, rootDir+"/") && isPluginRootMarkdown(strings.TrimPrefix(name, rootDir+"/")) {
+				if isPluginRootDocument(strings.TrimPrefix(name, rootDir+"/"), f.Mode()) {
 					continue
 				}
-				return fmt.Errorf("invalid structure in %s: must only contain left4dead2 folder and root markdown docs, found %s", rootDir, name)
+				return fmt.Errorf("invalid structure in %s: expected left4dead2 folder, root markdown docs or LICENSE, found %s", rootDir, name)
 			}
 		}
 
@@ -371,6 +378,11 @@ func isJunkFile(name string) bool {
 func isPluginRootMarkdown(name string) bool {
 	name = strings.Trim(name, "/")
 	return name != "" && !strings.Contains(name, "/") && strings.HasSuffix(strings.ToLower(name), ".md")
+}
+
+// Root documents stay in the plugin library. Only Markdown is used for the README.
+func isPluginRootDocument(name string, mode os.FileMode) bool {
+	return mode.IsRegular() && (name == "LICENSE" || isPluginRootMarkdown(name))
 }
 
 func extractFiles(files []*zip.File, destDir string, stripPrefix string, decodedNames map[*zip.File]string) error {
