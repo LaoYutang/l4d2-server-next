@@ -51,6 +51,9 @@
   const authStore = useAuthStore();
   const isAdmin = computed(() => authStore.isAdmin);
 
+  // 将浮层挂在卡片外框内，避免首次悬停时浮层容器成为新的网格项。
+  const getStatusTooltipContainer = (trigger: HTMLElement) => trigger;
+
   const status = ref<ParsedServerStatus | null>(null);
   const loading = ref(false);
   const autoRefresh = ref(false);
@@ -349,7 +352,10 @@
 
     <!-- Status Stats - Compact Grid -->
     <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
-      <a-tooltip :title="status?.Hostname?.value || 'Unknown'">
+      <a-tooltip
+        :title="status?.Hostname?.value || 'Unknown'"
+        :get-popup-container="getStatusTooltipContainer"
+      >
         <div class="group self-start">
           <a-card
             hoverable
@@ -369,7 +375,10 @@
         </div>
       </a-tooltip>
 
-      <a-tooltip :title="status?.Map?.value || 'Unknown'">
+      <a-tooltip
+        :title="status?.Map?.value || 'Unknown'"
+        :get-popup-container="getStatusTooltipContainer"
+      >
         <div class="group self-start">
           <a-card
             hoverable

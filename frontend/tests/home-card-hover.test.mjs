@@ -5,7 +5,7 @@ import test from 'node:test';
 // Run against a local build preview, as in map-layout.test.mjs.
 const baseURL = process.env.HOME_LAYOUT_BASE_URL;
 
-test('home status cards stay raised at the bottom edge until the mouse leaves', {
+test('home status cards stay raised at the bottom edge without moving the sections below', {
   skip: !baseURL && 'Set HOME_LAYOUT_BASE_URL to run the browser hover regression',
 }, async (t) => {
   const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
@@ -29,18 +29,24 @@ test('home status cards stay raised at the bottom edge until the mouse leaves', 
     return route.continue();
   });
 
-  await page.goto(`${baseURL}/#/`);
-  await page.getByText('Local campaign', { exact: true }).waitFor();
   const cards = page.locator('.main-content .ant-card').filter({
     hasText: /服务器名称|当前地图|游戏难度|游戏模式/,
   });
   const tips = page.locator('.ant-tooltip-inner:visible');
+  const sectionTops = () => page.getByRole('heading', { name: /在线玩家列表|操作区/ })
+    .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().top));
 
   for (const [width, inset] of [[1440, 1], [390, 3]]) {
+    // Start each layout without the tooltip containers created on first hover.
+    await page.mouse.move(0, 0);
     await page.setViewportSize({ width, height: 960 });
+    await page.goto(`${baseURL}/`);
+    await page.getByText('Local campaign', { exact: true }).waitFor();
     await page.waitForTimeout(400);
     const boxes = await cards.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().toJSON()));
     assert.equal(boxes.length, 4);
+    const initialTops = await sectionTops();
+    assert.equal(initialTops.length, 2);
 
     for (const [i, box] of boxes.entries()) {
       const x = box.left + box.width / 2;
@@ -63,6 +69,7 @@ test('home status cards stay raised at the bottom edge until the mouse leaves', 
       );
       const expectedTip = [status.hostname, 'Local campaign'][i];
       assert.deepEqual(await tips.allTextContents(), expectedTip ? [expectedTip] : []);
+      assert.deepEqual(await sectionTops(), initialTops, `${width}px: card ${i} moved the sections below`);
 
       // Move directly between adjacent columns, and through the gaps in the stacked layout.
       if (width === 1440 && i < boxes.length - 1) continue;
@@ -73,6 +80,7 @@ test('home status cards stay raised at the bottom edge until the mouse leaves', 
         boxes.map((b) => b.top), 'all cards must return to rest in the gap',
       );
       assert.equal(await tips.count(), 0);
+      assert.deepEqual(await sectionTops(), initialTops);
     }
   }
 });
