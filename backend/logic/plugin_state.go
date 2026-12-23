@@ -255,16 +255,20 @@ func isSourceModBuildTool(p string) bool {
 }
 
 func scanPlugin(name string) (PluginMetadata, []string, error) {
-	m := PluginMetadata{Name: name, TypeDetectionVersion: pluginTypeDetectionVersion}
 	root, err := openPluginRoot(name)
 	if err != nil {
-		return m, nil, err
+		return PluginMetadata{Name: name, TypeDetectionVersion: pluginTypeDetectionVersion}, nil, err
 	}
 	defer root.Close()
+	return scanPluginFiles(name, root)
+}
+
+func scanPluginFiles(name string, root *os.Root) (PluginMetadata, []string, error) {
+	m := PluginMetadata{Name: name, TypeDetectionVersion: pluginTypeDetectionVersion}
 	var files []string
 	seen, ems := map[string]bool{}, map[string]bool{}
 	hasNUT, hasSM, hasOtherRuntime := false, false, false
-	err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -337,7 +341,11 @@ func refreshPluginMetadata(s *pluginState, name string) (PluginMetadata, []strin
 	if err != nil {
 		return m, nil, err
 	}
-	old := s.metadata(name)
+	return s.setMetadata(m), files, nil
+}
+
+func (s *pluginState) setMetadata(m PluginMetadata) PluginMetadata {
+	old := s.metadata(m.Name)
 	if old != nil {
 		m.ID, m.Extra = old.ID, old.Extra
 	}
@@ -349,7 +357,7 @@ func refreshPluginMetadata(s *pluginState, name string) (PluginMetadata, []strin
 	} else {
 		*old = m
 	}
-	return m, files, nil
+	return m
 }
 
 func initPluginMetadataLocked() (*pluginState, map[string]string, error) {

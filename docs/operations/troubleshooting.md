@@ -81,12 +81,18 @@ security_opt:
 
 同时确认数据卷没有被错误地挂载为空目录，导致 `srcds_run` 或游戏文件缺失。
 
+## 插件上传失败
+
+- 确认文件扩展名为 `.zip`、`.7z` 或 `.rar`。管理器按文件签名识别格式，更改扩展名不能把其他格式转换成支持的压缩包。
+- 按[插件包规范](/operations/plugin-package)检查目录、重名和大小限制。加密或分卷的文件请先在本地解压，再打成不加密的单个压缩包。
+- 一次上传多个包时，先查看“未启用插件”，避免重复上传已经成功的包。
+
 ## 插件启用后没有生效
 
 检查：
 
 - SourceMod 和 Metamod 是否正确启用。
-- 插件 ZIP 目录是否符合 [插件 ZIP 规范](/operations/plugin-package)。
+- 插件目录是否符合[插件包规范](/operations/plugin-package)。
 - 插件是否依赖额外扩展、gamedata 或 translations。
 - SourceMod 错误日志中是否有加载失败记录。
 - 是否需要换图或重启服务器。

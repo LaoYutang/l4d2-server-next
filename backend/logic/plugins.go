@@ -1,7 +1,6 @@
 package logic
 
 import (
-	"archive/zip"
 	"errors"
 	"fmt"
 	"io"
@@ -197,174 +196,6 @@ func decodeZipName(name string) string {
 	return name
 }
 
-func UploadPlugin(file io.ReaderAt, size int64, filename string) error {
-	defer acquirePluginOperation()()
-
-	zipReader, err := zip.NewReader(file, size)
-	if err != nil {
-		return err
-	}
-
-	// Filter valid files and fix encoding
-	var validFiles []*zip.File
-	// Map to store decoded names to avoid re-decoding
-	decodedNames := make(map[*zip.File]string)
-	seenLicenses := make(map[string]bool)
-
-	for _, f := range zipReader.File {
-		decodedName := decodeZipName(f.Name)
-		// Normalize path separators to forward slash
-		decodedName = strings.ReplaceAll(decodedName, "\\", "/")
-
-		if isJunkFile(decodedName) {
-			continue
-		}
-		if _, err := cleanPluginPath(strings.TrimSuffix(decodedName, "/")); err != nil {
-			return err
-		}
-		if f.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("插件 ZIP 不支持符号链接")
-		}
-		// Check LICENSE and PluginName/LICENSE before extracting any plugin.
-		if _, child, _ := strings.Cut(decodedName, "/"); decodedName == "LICENSE" || child == "LICENSE" {
-			key := strings.ToLower(decodedName)
-			if seenLicenses[key] {
-				return fmt.Errorf("插件 ZIP 路径重复: %s", decodedName)
-			}
-			seenLicenses[key] = true
-		}
-		decodedNames[f] = decodedName
-		validFiles = append(validFiles, f)
-	}
-
-	if len(validFiles) == 0 {
-		return fmt.Errorf("empty zip file or only junk files")
-	}
-
-	// Case A: Single plugin with optional root documents.
-	isSinglePlugin := true
-	hasSinglePluginRoot := false
-	for _, f := range validFiles {
-		name := decodedNames[f]
-		if name == "left4dead2" || strings.HasPrefix(name, "left4dead2/") {
-			hasSinglePluginRoot = true
-			continue
-		}
-		if isPluginRootDocument(name, f.Mode()) {
-			continue
-		}
-		isSinglePlugin = false
-		break
-	}
-	if !hasSinglePluginRoot {
-		isSinglePlugin = false
-	}
-
-	storePath := getStorePath()
-
-	if isSinglePlugin {
-		pluginName := strings.TrimSuffix(filename, filepath.Ext(filename))
-		if err := validatePluginName(pluginName); err != nil {
-			return err
-		}
-		destDir := filepath.Join(storePath, pluginName)
-
-		if _, err := os.Stat(destDir); !os.IsNotExist(err) {
-			return fmt.Errorf("plugin %s already exists", pluginName)
-		}
-
-		if err := extractFiles(validFiles, destDir, "", decodedNames); err != nil {
-			rollbackUploadedPlugin(pluginName)
-			return err
-		}
-		if err := registerPluginLocked(pluginName, "upload"); err != nil {
-			rollbackUploadedPlugin(pluginName)
-			return err
-		}
-		return nil
-	}
-
-	// Case B: Multiple plugins
-	// Group by root directory
-	pluginDirs := make(map[string][]*zip.File)
-
-	for _, f := range validFiles {
-		name := decodedNames[f]
-		// Zip uses forward slash
-		parts := strings.Split(name, "/")
-		if len(parts) < 2 {
-			// File at zip root (e.g. "readme.txt") -> Invalid for multi-plugin
-			return fmt.Errorf("invalid structure: file %s at root", name)
-		}
-		rootDir := parts[0]
-		pluginDirs[rootDir] = append(pluginDirs[rootDir], f)
-	}
-
-	// Validate each plugin dir
-	for rootDir, files := range pluginDirs {
-		if err := validatePluginName(rootDir); err != nil {
-			return err
-		}
-		// Each plugin has its own game directory and optional root documents.
-		expectedPrefix := rootDir + "/left4dead2/"
-
-		for _, f := range files {
-			name := decodedNames[f]
-
-			// Allow the directory itself (rootDir/left4dead2/)
-			if name == expectedPrefix || name == strings.TrimSuffix(expectedPrefix, "/") {
-				continue
-			}
-
-			if !strings.HasPrefix(name, expectedPrefix) {
-				// Also allow rootDir/ itself if it's explicitly in the zip
-				if name == rootDir || name == rootDir+"/" {
-					continue
-				}
-				if isPluginRootDocument(strings.TrimPrefix(name, rootDir+"/"), f.Mode()) {
-					continue
-				}
-				return fmt.Errorf("invalid structure in %s: expected left4dead2 folder, root markdown docs or LICENSE, found %s", rootDir, name)
-			}
-		}
-
-		// Ensure left4dead2 folder exists (either explicitly or implicitly)
-		hasL4D2 := false
-		for _, f := range files {
-			name := decodedNames[f]
-			if strings.HasPrefix(name, expectedPrefix) {
-				hasL4D2 = true
-				break
-			}
-		}
-
-		if !hasL4D2 {
-			return fmt.Errorf("invalid structure in %s: left4dead2 folder missing", rootDir)
-		}
-
-		// Check collision
-		destDir := filepath.Join(storePath, rootDir)
-		if _, err := os.Stat(destDir); !os.IsNotExist(err) {
-			return fmt.Errorf("plugin %s already exists", rootDir)
-		}
-	}
-
-	// Extract all
-	for rootDir, files := range pluginDirs {
-		destDir := filepath.Join(storePath, rootDir)
-		if err := extractFiles(files, destDir, rootDir+"/", decodedNames); err != nil {
-			rollbackUploadedPlugin(rootDir)
-			return err
-		}
-		if err := registerPluginLocked(rootDir, "upload"); err != nil {
-			rollbackUploadedPlugin(rootDir)
-			return err
-		}
-	}
-
-	return nil
-}
-
 func isJunkFile(name string) bool {
 	if strings.HasPrefix(name, "__MACOSX/") {
 		return true
@@ -383,68 +214,6 @@ func isPluginRootMarkdown(name string) bool {
 // Root documents stay in the plugin library. Only Markdown is used for the README.
 func isPluginRootDocument(name string, mode os.FileMode) bool {
 	return mode.IsRegular() && (name == "LICENSE" || isPluginRootMarkdown(name))
-}
-
-func extractFiles(files []*zip.File, destDir string, stripPrefix string, decodedNames map[*zip.File]string) error {
-	for _, f := range files {
-		// Get decoded name
-		name := decodedNames[f]
-
-		// Strip prefix
-		relPath := name
-		if stripPrefix != "" {
-			relPath = strings.TrimPrefix(name, stripPrefix)
-		}
-
-		if relPath == "" {
-			continue
-		}
-
-		fpath := filepath.Join(destDir, relPath)
-
-		// Prevent Zip Slip
-		if !strings.HasPrefix(fpath, filepath.Clean(destDir)+string(os.PathSeparator)) {
-			return fmt.Errorf("illegal file path: %s", fpath)
-		}
-
-		if f.FileInfo().IsDir() {
-			os.MkdirAll(fpath, os.ModePerm)
-			continue
-		}
-
-		if err := os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
-			return err
-		}
-
-		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
-		if err != nil {
-			return err
-		}
-
-		rc, err := f.Open()
-		if err != nil {
-			outFile.Close()
-			return err
-		}
-
-		_, err = io.Copy(outFile, rc)
-
-		outFile.Close()
-		rc.Close()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func rollbackUploadedPlugin(name string) {
-	root, err := os.OpenRoot(getStorePath())
-	if err != nil {
-		return
-	}
-	defer root.Close()
-	_ = root.RemoveAll(name)
 }
 
 func normalizeRelPath(relPath string) string {
@@ -858,6 +627,10 @@ func DisablePlugins(names []string) error {
 }
 
 func GetPluginReadme(name string) (content string, fileName string, err error) {
+	defer acquirePluginOperation()()
+	if err := validatePluginName(name); err != nil {
+		return "", "", err
+	}
 	storePath := getStorePath()
 	pluginDir := filepath.Join(storePath, name)
 

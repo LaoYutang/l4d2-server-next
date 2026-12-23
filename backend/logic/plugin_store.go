@@ -90,6 +90,7 @@ func StartStorePluginDownload(ctx context.Context, name, proxy, repo string) (St
 	if err != nil {
 		return StorePluginDownloadProgress{}, err
 	}
+	defer acquirePluginOperation()()
 	if _, err := os.Lstat(filepath.Join(getStorePath(), name)); !os.IsNotExist(err) {
 		return StorePluginDownloadProgress{}, fmt.Errorf("插件 %s 已存在或不可访问", name)
 	}

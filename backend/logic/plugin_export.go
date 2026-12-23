@@ -303,6 +303,7 @@ func (t *pluginExportTask) writeZip(files []pluginExportFile) error {
 }
 
 func collectPluginExportFiles(storePath string) ([]pluginExportFile, error) {
+	defer acquirePluginOperation()()
 	entries, err := os.ReadDir(storePath)
 	if err != nil {
 		if os.IsNotExist(err) {

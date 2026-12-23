@@ -156,6 +156,7 @@ func FetchStorePlugins(ctx context.Context, force bool, proxy, repo string) ([]S
 	if err != nil {
 		return nil, err
 	}
+	defer acquirePluginOperation()()
 	installed := map[string]bool{}
 	entries, err := os.ReadDir(getStorePath())
 	if err != nil && !os.IsNotExist(err) {
