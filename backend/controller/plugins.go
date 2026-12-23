@@ -31,14 +31,24 @@ func UploadPlugin(c *gin.Context) {
 		return
 	}
 
+	// Bound the whole multipart body before Gin can buffer files in memory or on disk.
+	const bodyLimit = logic.MaxPluginUploadBytes + (1 << 20)
+	if c.Request.ContentLength > bodyLimit {
+		FailWithError(c, http.StatusRequestEntityTooLarge, "单次插件上传不能超过 512 MiB")
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, bodyLimit)
 	form, err := c.MultipartForm()
 	if err != nil {
-		if err = c.Request.ParseMultipartForm(32 << 20); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			FailWithError(c, http.StatusRequestEntityTooLarge, "单次插件上传不能超过 512 MiB")
+		} else {
 			FailWithError(c, http.StatusBadRequest, "解析表单失败: %v", err)
-			return
 		}
-		form = c.Request.MultipartForm
+		return
 	}
+	defer form.RemoveAll()
 
 	files := form.File["file"]
 	if len(files) == 0 {
@@ -47,20 +57,30 @@ func UploadPlugin(c *gin.Context) {
 	}
 
 	var filenames []string
+	var total int64
 	for _, header := range files {
+		total += header.Size
+		if total > logic.MaxPluginUploadBytes {
+			FailWithError(c, http.StatusRequestEntityTooLarge, "单次插件上传不能超过 512 MiB")
+			return
+		}
 		filenames = append(filenames, header.Filename)
 	}
 	defer LogOp(c, "上传插件: "+strings.Join(filenames, ", "))()
 
 	var errs []string
 	for _, header := range files {
+		if c.Request.Context().Err() != nil {
+			errs = append(errs, "上传已取消，剩余插件包未处理")
+			break
+		}
 		file, err := header.Open()
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s 打开失败: %v", header.Filename, err))
 			continue
 		}
 
-		if err := logic.UploadPlugin(file, header.Size, header.Filename); err != nil {
+		if err := logic.UploadPluginContext(c.Request.Context(), file, header.Size, header.Filename); err != nil {
 			errs = append(errs, fmt.Sprintf("%s 上传失败: %v", header.Filename, err))
 		}
 		file.Close()

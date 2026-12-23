@@ -12,14 +12,14 @@ const compile = (source) => ts.transpileModule(source, {
 const service = compile(read('services/api.ts'));
 const component = read('views/Plugins.vue');
 const script = compile(component.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1] +
-  '\nglobalThis.store = { getCurrentStoreProxy, incompatibleProxy, downloadFromStore, selectedProxy, proxyOptions, customRepo, openStore, storePlugins, fetchStorePlugins, downloadProgress, getStoreDownloadBytes };');
+  '\nglobalThis.store = { getCurrentStoreProxy, incompatibleProxy, downloadFromStore, selectedProxy, proxyOptions, customRepo, openStore, storePlugins, fetchStorePlugins, downloadProgress, getStoreDownloadBytes, handleUpload, pluginArchiveExtensions };');
 const officialProxy = 'https://gh-proxy.laoyutang.cn/';
 const proxyKey = 'l4d2_manager_plugin_proxy';
 const tokenKey = 'l4d2_manager_github_token';
 const hongKongProxy = 'https://hk.gh-proxy.org/';
 
 // Execute the SFC setup and ApiService without a browser or a network request.
-function setup(t, saved, repo) {
+function setup(t, saved, repo, message = { error: assert.fail }) {
   const storage = new Map([[tokenKey, 'obsolete-secret']]);
   if (saved !== undefined) storage.set(proxyKey, saved);
   if (repo) storage.set('l4d2_manager_plugin_repo', repo);
@@ -38,7 +38,7 @@ function setup(t, saved, repo) {
       if (id === 'vue') return { ...vue, onMounted(fn) { mounted = fn; }, onUnmounted() {}, onErrorCaptured() {} };
       if (id === '../stores/auth') return { useAuthStore: () => ({ isAdmin: true }) };
       if (id === '../services/api') return globals.exports;
-      if (id === 'ant-design-vue') return { message: { error: assert.fail } };
+      if (id === 'ant-design-vue') return { message, Upload: { LIST_IGNORE: 'ignore' } };
       return {};
     },
   };
@@ -52,6 +52,42 @@ function setup(t, saved, repo) {
   mounted();
   return { ...globals.store, api, storage, touched };
 }
+
+test('manual upload submits each selection once, refreshes after partial failure and allows retries', async (t) => {
+  const errors = [], requests = [];
+  const { api, handleUpload, pluginArchiveExtensions, openStore, storePlugins } = setup(t, undefined, undefined, {
+    loading: () => () => {}, success() {}, error: msg => errors.push(msg),
+  });
+  assert.equal(pluginArchiveExtensions.join(','), '.zip,.7z,.rar');
+  let refreshes = 0;
+  api.getPlugins = async () => { refreshes++; return []; };
+  api.post = async (url, { file }) => {
+    requests.push([url, file.map(f => f.name)]);
+    return requests.length === 1 ? new Response('A.ZIP 重名', { status: 400 }) : Response.json({});
+  };
+  async function select(files) {
+    for (const file of files) assert.equal(handleUpload(file, files), 'ignore');
+    await new Promise(setImmediate);
+  }
+  const max = 512 * 1024 * 1024;
+  await select([{ name: 'A.ZIP', size: max }, { name: 'B.rar', size: 1 }]);
+  assert.equal(requests.length, 0);
+  assert.match(errors.shift(), /512 MiB/);
+  api.getStorePlugins = async () => [{ name: 'B', installed: refreshes > 0 }];
+  openStore();
+  await new Promise(setImmediate);
+  assert.equal(storePlugins.value[0].installed, false);
+  await select(['skip.txt', 'A.ZIP', 'B.7z', 'C.rAr'].map(name => ({ name, size: 1 })));
+  assert.deepEqual(requests, [['/plugins/upload', ['A.ZIP', 'B.7z', 'C.rAr']]]);
+  assert.match(errors.shift(), /不支持/);
+  assert.match(errors.shift(), /A.ZIP 重名/);
+  assert.equal(refreshes, 1);
+  assert.equal(storePlugins.value[0].installed, true);
+  await select([{ name: 'A.ZIP', size: max }]);
+  assert.deepEqual(requests[1], ['/plugins/upload', ['A.ZIP']]);
+  assert.equal(refreshes, 2);
+  assert.deepEqual(errors, []);
+});
 
 test('Hong Kong preset migrates and persists only the old root preset', (t) => {
   for (const old of ['https://hk.gh-proxy.com/', 'https://hk.gh-proxy.com']) {

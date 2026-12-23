@@ -57,7 +57,7 @@ export default defineConfig({
       {
         text: '运维手册',
         items: [
-          { text: '插件 ZIP 规范', link: '/operations/plugin-package' },
+          { text: '插件包规范', link: '/operations/plugin-package' },
           { text: '地图资源精简', link: '/operations/map-trim' },
           { text: '备份迁移流程', link: '/operations/migration' },
           { text: '常见问题排查', link: '/operations/troubleshooting' },

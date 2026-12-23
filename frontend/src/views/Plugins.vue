@@ -50,7 +50,7 @@
     type PluginExportProgress,
     type PluginExportDownloadProgress,
   } from '../services/api';
-  import type { UploadProps, TablePaginationConfig } from 'ant-design-vue';
+  import type { TablePaginationConfig } from 'ant-design-vue';
   import TextFileEditorModal from '../components/TextFileEditorModal.vue';
   import PluginConfigModal from '../components/PluginConfigModal.vue';
   import PluginDetailModal from '../components/PluginDetailModal.vue';
@@ -98,7 +98,8 @@
   const plugins = ref<Plugin[]>([]);
   const loading = ref(false);
   const uploading = ref(false);
-  const fileList = ref<UploadProps['fileList']>([]);
+  const pluginArchiveExtensions = ['.zip', '.7z', '.rar'];
+  const maxPluginUploadBytes = 512 * 1024 * 1024;
   const activeTab = ref('enabled');
   const selectedRowKeys = ref<string[]>([]);
   const searchText = ref('');
@@ -206,8 +207,6 @@
   const detailModalVisible = ref(false);
   const currentDetailPlugin = ref('');
   const currentDetailIsStore = ref(false);
-  const pendingFiles = ref<File[]>([]);
-  let uploadTimer: any = null;
 
   const exportProgressVisible = ref(false);
   const exportingPlugins = ref(false);
@@ -327,52 +326,59 @@
     );
   });
 
+  let pluginListRequest = 0;
   const fetchPlugins = async () => {
+    const request = ++pluginListRequest;
     loading.value = true;
     try {
-      plugins.value = await api.getPlugins();
+      const list = await api.getPlugins();
+      if (request === pluginListRequest && !pluginViewUnmounted) plugins.value = list;
     } catch (error: any) {
-      message.error('加载插件失败: ' + error.message);
+      if (request === pluginListRequest && !pluginViewUnmounted) {
+        message.error('加载插件失败: ' + error.message);
+      }
     } finally {
-      loading.value = false;
+      if (request === pluginListRequest) loading.value = false;
     }
   };
 
-  const processPendingUploads = async () => {
-    const filesToUpload = [...pendingFiles.value];
-    pendingFiles.value = [];
-
-    if (filesToUpload.length === 0) return;
-
-    const hide = message.loading(`正在上传 ${filesToUpload.length} 个插件...`, 0);
+  const uploadPlugins = async (files: File[]) => {
+    const hide = message.loading(`正在上传 ${files.length} 个插件包...`, 0);
     uploading.value = true;
     try {
-      await api.uploadPlugin(filesToUpload);
-      message.success('插件上传成功');
-      fileList.value = [];
-      fetchPlugins();
+      await api.uploadPlugin(files);
+      message.success(`已上传 ${files.length} 个插件包`);
     } catch (error: any) {
       message.error('上传失败: ' + error.message);
     } finally {
       uploading.value = false;
       hide();
+      // 同一次选择的压缩包各自入库，报错时也可能有部分上传成功。
+      if (!pluginViewUnmounted) {
+        fetchPlugins();
+        if (storeVisible.value) fetchStorePlugins();
+      }
     }
   };
 
-  const handleUpload = (file: File) => {
-    if (!file.name.endsWith('.zip')) {
-      message.error('只允许上传 .zip 格式的文件');
-      return false;
+  const reportUnsupportedArchive = () => {
+    message.error('已跳过不支持的文件，请选择 .zip、.7z 或 .rar 插件包');
+  };
+
+  const handleUpload = (file: File, selection: File[]) => {
+    // beforeUpload 会按文件逐个触发，每次选择只提交一次。
+    if (file === selection[0] && !uploading.value) {
+      const files = selection.filter(({ name }) =>
+        pluginArchiveExtensions.some(ext => name.toLowerCase().endsWith(ext))
+      );
+      if (files.length !== selection.length) reportUnsupportedArchive();
+      if (files.reduce((total, item) => total + item.size, 0) > maxPluginUploadBytes) {
+        message.error('每次上传的插件包合计不能超过 512 MiB，请分批上传或减小压缩包');
+      } else if (files.length) {
+        uploadPlugins(files);
+      }
     }
-
-    pendingFiles.value.push(file);
-
-    if (uploadTimer) clearTimeout(uploadTimer);
-    uploadTimer = setTimeout(() => {
-      processPendingUploads();
-    }, 100);
-
-    return false; // Prevent default upload behavior
+    return AUpload.LIST_IGNORE;
   };
 
   const isPluginExportActive = computed(() => {
@@ -1447,7 +1453,7 @@
         <!-- Disabled Plugins Tab -->
         <a-tab-pane key="disabled" tab="未启用插件" v-if="authStore.isAdmin">
           <div
-            class="mb-4 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4"
+            class="mb-4 flex flex-col lg:flex-row lg:flex-wrap justify-between items-start lg:items-center gap-4"
           >
             <div class="flex flex-col sm:flex-row gap-2 w-full lg:w-auto">
               <a-input
@@ -1485,7 +1491,7 @@
               </div>
             </div>
 
-            <div class="flex flex-row sm:flex-row gap-2 w-full lg:w-auto lg:items-center">
+            <div class="flex flex-wrap gap-2 w-full lg:w-auto lg:items-center">
               <div
                 v-if="selectedRowKeys.length > 0 && authStore.isAdmin"
                 class="flex gap-2 w-full sm:w-auto"
@@ -1515,17 +1521,21 @@
               <div class="flex flex-col sm:flex-row gap-2 w-full lg:w-auto">
                 <a-upload
                   v-if="authStore.isAdmin"
-                  v-model:file-list="fileList"
                   :before-upload="handleUpload"
-                  accept=".zip"
+                  :accept="pluginArchiveExtensions.join(',')"
+                  @reject="reportUnsupportedArchive"
                   :show-upload-list="false"
                   :disabled="uploading"
                   multiple
                   class="flex-1"
                 >
-                  <a-button :loading="uploading" class="!flex !items-center !justify-center w-full">
+                  <a-button
+                    :loading="uploading"
+                    title="支持 ZIP、7z、RAR4 和 RAR5，每次上传合计最多 512 MiB"
+                    class="!flex !items-center !justify-center w-full"
+                  >
                     <template #icon><UploadOutlined /></template>
-                    上传插件 (.zip)
+                    上传插件 (ZIP/7z/RAR)
                   </a-button>
                 </a-upload>
 
