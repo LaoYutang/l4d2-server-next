@@ -58,7 +58,7 @@ func ListSourceModLogs(c *gin.Context) {
 	}
 	result := LogListResponse{Installed: scan.Installed}
 	if c.GetString("role") == middlewares.RoleAdmin {
-		if file, err := logic.OpenConsoleLog(c.Request.Context()); err == nil {
+		if file, err := logic.OpenConsoleLog(); err == nil {
 			defer file.Close()
 			if info, err := file.Stat(); err == nil {
 				result.Console = &consoleLogInfo{Name: "console.log", Size: info.Size()}
@@ -187,7 +187,7 @@ func StreamSourceModLog(c *gin.Context) {
 			c.String(http.StatusBadRequest, "控制台日志不接收文件名")
 			return
 		}
-		file, err := logic.OpenConsoleLog(c.Request.Context())
+		file, err := logic.OpenConsoleLog()
 		if err != nil {
 			c.String(http.StatusNotFound, logic.ErrConsoleLogUnavailable.Error())
 			return
@@ -293,7 +293,7 @@ func streamLog(c *gin.Context, file *os.File, console bool) {
 				return
 			}
 			if console && !now.Before(nextCheck) {
-				if !logic.ConsoleLogActive(c.Request.Context(), file) {
+				if !logic.ConsoleLogReadable(file) {
 					c.SSEvent("unavailable", gin.H{})
 					flusher.Flush()
 					return

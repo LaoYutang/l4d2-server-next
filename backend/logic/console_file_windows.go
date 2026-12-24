@@ -6,8 +6,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func openConsoleEntry(root *os.Root, name string, flags int) (*os.File, error) {
-	return root.OpenFile(name, flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+func openConsoleEntry(root *os.Root, flags int) (*os.File, error) {
+	return root.OpenFile(consoleFileName, flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 }
 
 func consoleFileSingleLink(file *os.File, _ os.FileInfo) bool {

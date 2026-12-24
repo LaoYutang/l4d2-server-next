@@ -137,52 +137,12 @@ func TestConsoleFileDetectsReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	replacement, err := openConsoleEntry(root, consoleFileName, os.O_WRONLY)
+	replacement, err := openConsoleEntry(root, os.O_WRONLY)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer replacement.Close()
-	if matchesConsoleEntry(root, consoleFileName, replacement, before) {
+	if matchesConsoleEntry(root, replacement, before) {
 		t.Fatal("accepted a different file between Lstat and open")
-	}
-}
-
-func TestConsoleMarkerReadOnly(t *testing.T) {
-	game := t.TempDir()
-	path := filepath.Join(game, "addons", "sourcemod", "data", "l4d2_manager_condebug.txt")
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("123456789ABCDEF0"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	marker, err := openConsoleMarker(game)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer marker.Close()
-	if _, err := marker.WriteString("unexpected"); err == nil {
-		t.Fatal("marker must be read-only")
-	}
-	if got, err := io.ReadAll(marker); err != nil || string(got) != "123456789ABCDEF0" {
-		t.Fatalf("marker content: %q, %v", got, err)
-	}
-}
-
-func TestConsoleMarkerRejectsLink(t *testing.T) {
-	game := t.TempDir()
-	data := filepath.Join(game, consoleProbeDir)
-	if err := os.MkdirAll(data, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(data, "other.txt"), []byte("123456789ABCDEF0"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("other.txt", filepath.Join(game, consoleProbePath)); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
-	}
-	if file, err := openConsoleMarker(game); err == nil {
-		file.Close()
-		t.Fatal("accepted a symlinked marker")
 	}
 }
