@@ -2,6 +2,7 @@ package rcon
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,6 +12,24 @@ import (
 	"testing"
 	"time"
 )
+
+func TestExecuteContextCancelsDuringAuthentication(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	address := startTestServer(t, func(conn net.Conn) error {
+		if _, err := readTestRequest(conn, authRequest, "test-password"); err != nil {
+			return err
+		}
+		cancel()
+		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			return fmt.Errorf("connection left open after cancellation: %v", err)
+		}
+		return nil
+	})
+	if got, err := ExecuteContext(ctx, address, "test-password", "status"); err == nil || got != "" {
+		t.Fatalf("cancelled probe returned %q, %v", got, err)
+	}
+}
 
 func startTestServer(t *testing.T, serve func(net.Conn) error) string {
 	t.Helper()

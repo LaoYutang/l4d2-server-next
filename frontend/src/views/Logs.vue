@@ -2,10 +2,12 @@
   import { computed, ref, onMounted, onUnmounted, nextTick, watch } from 'vue';
   import {
     api,
+    type LogStreamTarget,
     type SourceModLogCategory,
     type SourceModLogCleanupPreview,
     type SourceModLogDeleteResult,
     type SourceModLogFile,
+    type SourceModLogListResponse,
   } from '../services/api';
   import { useAuthStore } from '../stores/auth';
   import { message, Modal } from 'ant-design-vue';
@@ -35,7 +37,8 @@
   const authStore = useAuthStore();
   const installed = ref(true);
   const categories = ref<LogCategories>({ L: [], errors: [], other: [] });
-  const selectedFile = ref('');
+  const consoleLog = ref<SourceModLogListResponse['console']>();
+  const selectedFile = ref<LogStreamTarget>('');
   const logLines = ref<string[]>([]);
   const isPaused = ref(false);
   const isLoading = ref(false);
@@ -59,19 +62,25 @@
   let logStream: { close: () => void } | null = null;
   let logStreamSession = 0;
   let fileListRequestId = 0;
+  let consoleRevision = 0;
   let disposed = false;
   let cleanupPreviewRequestId = 0;
 
   const isAdmin = computed(() => authStore.isAdmin);
+  const isConsole = computed(() => typeof selectedFile.value !== 'string');
+  const selectedTitle = computed(() =>
+    typeof selectedFile.value === 'string' ? selectedFile.value : '游戏控制台 · console.log'
+  );
   const isViewerFocused = computed(() => isLogExpanded.value || (isMobileView.value && !!selectedFile.value));
   const allLogFiles = computed(() => [
     ...categories.value.L,
     ...categories.value.errors,
     ...categories.value.other,
   ]);
-  const selectedLogFile = computed(
+  const selectedSourceModLog = computed(
     () => allLogFiles.value.find((file) => file.name === selectedFile.value) || null
   );
+  const selectedLogFile = computed(() => isConsole.value ? consoleLog.value : selectedSourceModLog.value);
   const hasDeletableLogs = computed(() => allLogFiles.value.some((file) => file.deletable));
   const cleanupOkText = computed(() => `删除 ${cleanupPreview.value?.count || 0} 个日志`);
   const cleanupHasIssues = computed(
@@ -117,18 +126,21 @@
 
   const loadFileList = async () => {
     const requestId = ++fileListRequestId;
+    const revision = consoleRevision;
     isLoading.value = true;
     listError.value = '';
     try {
       const data = await api.getSourceModLogs();
       if (disposed || requestId !== fileListRequestId) return;
       installed.value = data.installed;
+      // A reset or unavailable event supersedes the in-flight console snapshot.
+      if (revision === consoleRevision) consoleLog.value = isAdmin.value ? data.console : undefined;
       categories.value = {
         L: data.categories?.L || [],
         errors: data.categories?.errors || [],
         other: data.categories?.other || [],
       };
-      if (selectedFile.value && !allLogFiles.value.some((file) => file.name === selectedFile.value)) {
+      if (selectedFile.value && !selectedLogFile.value) {
         clearSelectedLog();
       }
     } catch (e: any) {
@@ -153,20 +165,21 @@
     shouldAutoScroll.value = isNearBottom;
   };
 
-  const selectFile = (filename: string) => {
-    if (disposed || !filename) return;
+  const selectFile = (target: LogStreamTarget) => {
+    if (disposed || !target) return;
+    if (typeof target !== 'string' && (!isAdmin.value || !consoleLog.value)) return;
     closeLogStream();
     const session = logStreamSession;
-    selectedFile.value = filename;
+    selectedFile.value = target;
     logLines.value = [];
     logError.value = '';
     isPaused.value = false;
     shouldAutoScroll.value = true;
 
     logStream = api.streamLog(
-      filename,
+      target,
       (line) => {
-        if (disposed || session !== logStreamSession || selectedFile.value !== filename) return;
+        if (disposed || session !== logStreamSession) return;
         if (!isPaused.value && line !== '') {
           logLines.value.push(line);
           if (logLines.value.length > MAX_LOG_LINES) {
@@ -175,9 +188,21 @@
         }
       },
       (err) => {
-        if (disposed || session !== logStreamSession || selectedFile.value !== filename) return;
+        if (disposed || session !== logStreamSession) return;
         logError.value = err;
         message.error(err);
+      },
+      (event) => {
+        if (disposed || session !== logStreamSession || !isConsole.value) return;
+        consoleRevision++;
+        if (event === 'unavailable') {
+          consoleLog.value = undefined;
+          clearSelectedLog();
+          return;
+        }
+        if (consoleLog.value) consoleLog.value.size = 0;
+        clearDisplay();
+        shouldAutoScroll.value = true;
       }
     );
   };
@@ -196,9 +221,37 @@
     logLines.value = [];
   };
 
+  const clearConsoleLog = () => {
+    if (!isAdmin.value || !isConsole.value || !consoleLog.value || logError.value) return;
+    const session = logStreamSession;
+    const revision = consoleRevision;
+    Modal.confirm({
+      title: '清空游戏控制台日志？',
+      content: '将清空服务器上 console.log 的全部内容并保留文件。此操作无法撤销。',
+      okText: '清空文件',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        if (disposed || session !== logStreamSession || !isAdmin.value || logError.value) return;
+        if (revision !== consoleRevision) {
+          message.warning('日志已被清空，请重新确认当前内容');
+          return;
+        }
+        try {
+          await api.clearConsoleLog();
+          // The stream's reset event clears old lines before new output arrives.
+          if (!disposed) message.success('已清空游戏控制台日志');
+        } catch (e: any) {
+          if (!disposed) message.error(e.message || '清空游戏控制台日志失败');
+        }
+      },
+    });
+  };
+
   const deleteSelectedLog = () => {
-    const file = selectedLogFile.value;
+    const file = selectedSourceModLog.value;
     if (!file || !file.deletable || !isAdmin.value) return;
+    const session = logStreamSession;
 
     Modal.confirm({
       title: '删除服务器日志？',
@@ -207,23 +260,25 @@
       okType: 'danger',
       cancelText: '取消',
       onOk: async () => {
+        if (disposed || session !== logStreamSession || !isAdmin.value) return;
         const filename = file.name;
         closeLogStream();
+        const closingSession = logStreamSession;
         try {
           const result = await api.deleteSourceModLogs([{ name: file.name, version: file.version }]);
           await loadFileList();
           if (result.deleted.includes(filename)) {
-            clearSelectedLog();
+            if (closingSession === logStreamSession) clearSelectedLog();
             message.success(`已删除 ${filename}，释放 ${formatFileSize(result.freed_bytes)}`);
             return;
           }
 
           const issue = result.skipped[0] || result.failed[0];
           message.warning(issue?.message || '日志未删除，请刷新后重试');
-          reopenLogIfAvailable(filename);
+          if (closingSession === logStreamSession) reopenLogIfAvailable(filename);
         } catch (e: any) {
           message.error(e.message || '删除日志失败');
-          reopenLogIfAvailable(filename);
+          if (closingSession === logStreamSession) reopenLogIfAvailable(filename);
         }
       },
     });
@@ -281,11 +336,12 @@
 
     const targets = preview.candidates.map((file) => ({ name: file.name, version: file.version }));
     const targetedNames = new Set(targets.map((file) => file.name));
-    const previousSelectedFile = selectedFile.value;
+    const previousSelectedFile = typeof selectedFile.value === 'string' ? selectedFile.value : '';
     const selectedIsTargeted = targetedNames.has(previousSelectedFile);
     if (selectedIsTargeted) {
       closeLogStream();
     }
+    const closingSession = logStreamSession;
 
     cleanupDeleting.value = true;
     cleanupResult.value = null;
@@ -294,7 +350,7 @@
       cleanupResult.value = result;
       await loadFileList();
 
-      if (selectedIsTargeted) {
+      if (selectedIsTargeted && closingSession === logStreamSession) {
         if (result.deleted.includes(previousSelectedFile)) {
           clearSelectedLog();
         } else {
@@ -315,7 +371,7 @@
       }
     } catch (e: any) {
       message.error(e.message || '批量清理日志失败');
-      if (selectedIsTargeted) {
+      if (selectedIsTargeted && closingSession === logStreamSession) {
         reopenLogIfAvailable(previousSelectedFile);
       }
     } finally {
@@ -334,7 +390,8 @@
   };
 
   watch(
-    () => logLines.value.length,
+    // At MAX_LOG_LINES the array rolls forward without changing length.
+    [logLines, () => logLines.value.length],
     () => {
       nextTick(scrollToBottom);
     }
@@ -376,7 +433,8 @@
             <FileTextOutlined /> 日志查看
           </h1>
           <p class="text-gray-500 dark:text-gray-400 mt-1">
-            查看 SourceMod 插件日志、错误日志及其他日志文件，支持实时推送
+            <template v-if="consoleLog">{{ installed ? '实时查看游戏控制台和 SourceMod 日志' : '实时查看游戏控制台日志' }}</template>
+            <template v-else>查看 SourceMod 插件日志、错误日志及其他日志文件，支持实时推送</template>
           </p>
         </div>
       </div>
@@ -405,13 +463,13 @@
             <div class="flex items-center justify-between gap-2">
               <span class="font-bold text-gray-800 dark:text-gray-100">日志文件列表</span>
               <div class="flex items-center flex-shrink-0">
-                <a-tooltip v-if="isAdmin" title="按类型和时间批量清理历史日志">
+                <a-tooltip v-if="isAdmin && installed" title="按类型和时间批量清理 SourceMod 历史日志">
                   <span>
                     <a-button
                       type="text"
                       size="small"
                       danger
-                      :disabled="!installed || !hasDeletableLogs"
+                      :disabled="!hasDeletableLogs"
                       @click="openCleanupModal"
                       class="!flex !items-center !justify-center"
                     >
@@ -437,12 +495,34 @@
 
             <a-alert v-if="listError" class="log-list-error" type="error" show-icon message="日志列表加载失败" :description="listError" />
 
-            <div v-if="!installed" class="text-center py-8 text-gray-500 dark:text-gray-400">
+            <div v-if="!installed && !consoleLog" class="text-center py-8 text-gray-500 dark:text-gray-400">
               <FileTextOutlined class="text-4xl mb-2" />
               <p>请安装 SourceMod</p>
             </div>
 
             <div v-else class="log-file-list flex-1 min-h-0 min-w-0 overflow-y-auto space-y-3">
+              <div v-if="consoleLog">
+                <div class="text-xs font-semibold text-gray-500 dark:text-gray-400 px-1 py-1">
+                  游戏控制台
+                </div>
+                <button
+                  type="button"
+                  class="log-file-item flex w-full min-w-0 items-center justify-between border-0 px-2 py-1.5 rounded cursor-pointer text-left text-sm transition-colors"
+                  :aria-pressed="isConsole"
+                  :class="
+                    isConsole
+                      ? 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300'
+                      : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'
+                  "
+                  @click="selectFile({ source: 'console' })"
+                >
+                  <span class="truncate flex-1 mr-2">{{ consoleLog.name }}</span>
+                  <span class="text-xs text-gray-400 dark:text-gray-500 flex-shrink-0">{{
+                    formatFileSize(consoleLog.size)
+                  }}</span>
+                </button>
+              </div>
+
               <!-- L Logs -->
               <div v-if="categories.L?.length > 0">
                 <div class="text-xs font-semibold text-gray-500 dark:text-gray-400 px-1 py-1">
@@ -529,6 +609,7 @@
 
               <div
                 v-if="
+                  !consoleLog &&
                   categories.L?.length === 0 &&
                   categories.errors?.length === 0 &&
                   categories.other?.length === 0
@@ -559,15 +640,15 @@
             class="log-toolbar flex flex-col xl:flex-row xl:items-center justify-between gap-2 px-4 py-3 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 transition-colors"
           >
             <div class="flex items-center gap-2 min-w-0">
-              <span class="log-file-name min-w-0 flex-1 font-mono text-sm text-gray-700 dark:text-gray-300 truncate" :title="selectedFile">
-                {{ selectedFile || '请选择日志文件' }}
+              <span class="log-file-name min-w-0 flex-1 font-mono text-sm text-gray-700 dark:text-gray-300 truncate" :title="selectedTitle">
+                {{ selectedTitle || '请选择日志文件' }}
               </span>
               <a-tag v-if="isPaused" color="orange" class="ml-2 flex-shrink-0">已暂停</a-tag>
               <a-tag v-if="selectedFile" color="blue" class="ml-2 flex-shrink-0">
                 {{ logLines.length }}/{{ MAX_LOG_LINES }}
               </a-tag>
             </div>
-            <div class="flex flex-wrap items-center justify-end gap-2 flex-shrink-0">
+            <div class="flex flex-wrap items-center justify-end gap-2 flex-shrink-0" :class="{ 'log-admin-actions': isAdmin }">
               <a-button
                 v-if="isMobileView && selectedFile"
                 size="small"
@@ -612,16 +693,27 @@
                 <template #icon><ClearOutlined /></template>
                 清空显示
               </a-button>
+              <a-button
+                v-if="isAdmin && isConsole"
+                size="small"
+                danger
+                :disabled="!!logError"
+                @click="clearConsoleLog"
+                class="!flex !items-center !justify-center"
+              >
+                <template #icon><DeleteOutlined /></template>
+                清空文件
+              </a-button>
               <a-tooltip
-                v-if="isAdmin"
-                :title="selectedLogFile && !selectedLogFile.deletable ? selectedLogFile.protected_reason : ''"
+                v-else-if="isAdmin"
+                :title="selectedSourceModLog && !selectedSourceModLog.deletable ? selectedSourceModLog.protected_reason : ''"
               >
                 <span>
                   <a-button
                     size="small"
                     danger
                     @click="deleteSelectedLog"
-                    :disabled="!selectedLogFile || !selectedLogFile.deletable"
+                    :disabled="!selectedSourceModLog || !selectedSourceModLog.deletable"
                     class="!flex !items-center !justify-center"
                   >
                     <template #icon><DeleteOutlined /></template>
@@ -993,6 +1085,17 @@
     }
 
     .log-stream-error :deep(.ant-alert-action .ant-btn) {
+      width: 100%;
+    }
+  }
+
+  @media (max-width: 479px) {
+    .log-admin-actions {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .log-admin-actions :deep(.ant-btn) {
       width: 100%;
     }
   }
