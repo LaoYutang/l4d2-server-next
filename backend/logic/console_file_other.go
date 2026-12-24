@@ -4,7 +4,7 @@ package logic
 
 import "os"
 
-func openConsoleEntry(_ *os.Root, _ string, _ int) (*os.File, error) {
+func openConsoleEntry(_ *os.Root, _ int) (*os.File, error) {
 	return nil, errUnsafeConsoleFile
 }
 
