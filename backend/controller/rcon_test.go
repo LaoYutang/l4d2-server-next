@@ -51,6 +51,10 @@ func TestRconReturnsCompleteMultiPacketOutput(t *testing.T) {
 }
 
 func serveConsoleRCON(listener net.Listener, output string) error {
+	return serveTestRCONCommand(listener, "sm plugins list", output)
+}
+
+func serveTestRCONCommand(listener net.Listener, command, output string) error {
 	conn, err := listener.Accept()
 	if err != nil {
 		return err
@@ -88,7 +92,7 @@ func serveConsoleRCON(listener net.Listener, output string) error {
 	} else if err := writeResponse(id, 2, ""); err != nil {
 		return err
 	}
-	commandID, err := readRequest(2, "sm plugins list")
+	commandID, err := readRequest(2, command)
 	if err != nil {
 		return err
 	}

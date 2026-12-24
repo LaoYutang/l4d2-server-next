@@ -14,6 +14,8 @@ const code = ts.transpileModule(`${script}
     clearDisplay, toggleLogExpanded, handleViewportChange, scrollToBottom,
     selectedFile, logLines, isPaused, isLogExpanded, isMobileView, isViewerFocused,
     logError, listError, isLoading, categories, logContainer, shouldAutoScroll,
+    consoleLog, isConsole, clearConsoleLog, selectedSourceModLog, deleteSelectedLog,
+    cleanupPreview, confirmCleanup,
   };
 `, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 
@@ -26,9 +28,10 @@ const deferred = () => {
 const file = (name) => ({ name, category: 'L', size: 10, deletable: false, version: 'fixture' });
 const listing = (...names) => ({ installed: true, categories: { L: names.map(file), errors: [], other: [] } });
 
-function harness({ mobile = true, getSourceModLogs = async () => listing('A.log', 'B.log') } = {}) {
+function harness({ mobile = true, isAdmin = true, getSourceModLogs = async () => listing('A.log', 'B.log'), api = {} } = {}) {
   const streams = [];
   const errors = [];
+  const confirmations = [];
   let mount;
   let unmount;
   const media = { matches: mobile, listener: null, addEventListener(_type, listener) { this.listener = listener; }, removeEventListener() { this.listener = null; } };
@@ -43,21 +46,128 @@ function harness({ mobile = true, getSourceModLogs = async () => listing('A.log'
       };
       if (id === '../services/api') return { api: {
         getSourceModLogs,
-        streamLog(name, onLine, onError) {
-          const stream = { name, onLine, onError, closed: false, close() { this.closed = true; } };
+        streamLog(name, onLine, onError, onEvent) {
+          const stream = { name, onLine, onError, onEvent, closed: false, close() { this.closed = true; } };
           streams.push(stream);
           return stream;
         },
+        ...api,
       } };
-      if (id === '../stores/auth') return { useAuthStore: () => ({ isAdmin: true }) };
-      if (id === 'ant-design-vue') return { message: { error: (text) => errors.push(text) }, Modal: {} };
+      if (id === '../stores/auth') return { useAuthStore: () => ({ isAdmin }) };
+      if (id === 'ant-design-vue') return {
+        message: { error: (text) => errors.push(text), success() {}, warning() {} },
+        Modal: { confirm: (options) => confirmations.push(options) },
+      };
       if (id === '@ant-design/icons-vue') return {};
       throw new Error(`Unexpected import: ${id}`);
     },
   };
   vm.runInNewContext(code, context, { filename: 'Logs.vue setup' });
-  return { state: context.state, streams, errors, media, mount: () => mount(), unmount: () => unmount() };
+  return { state: context.state, streams, errors, confirmations, media, mount: () => mount(), unmount: () => unmount() };
 }
+
+const consoleOnly = () => ({ installed: false, console: { name: 'console.log', size: 30 } });
+const consoleTarget = { source: 'console' };
+
+test('console is independent of SourceMod and hidden for guests or when unavailable', async () => {
+  for (const options of [{ isAdmin: false, getSourceModLogs: consoleOnly }, {}]) {
+    const { state, streams, confirmations } = harness(options);
+    await state.loadFileList();
+    state.selectFile(consoleTarget);
+    state.clearConsoleLog();
+    assert.equal(state.consoleLog.value, undefined);
+    assert.equal(streams.length, 0);
+    assert.equal(confirmations.length, 0);
+  }
+});
+
+test('confirmed clear resets the same console stream and preserves lines received before the POST returns', async () => {
+  const pending = deferred();
+  let clears = 0;
+  const { state, streams, confirmations } = harness({
+    getSourceModLogs: consoleOnly,
+    api: { clearConsoleLog: () => { clears++; return pending.promise; } },
+  });
+  await state.loadFileList();
+  state.selectFile(consoleTarget);
+  const [stream] = streams;
+  assert.equal(stream.name.source, 'console');
+  assert.equal(state.isViewerFocused.value, true);
+  stream.onLine('old');
+  state.clearDisplay();
+  assert.equal(state.consoleLog.value.size, 30);
+  stream.onLine('more');
+  state.clearConsoleLog();
+  assert.equal(clears, 0);
+  const request = confirmations[0].onOk();
+  assert.equal(clears, 1);
+  stream.onEvent('reset');
+  assert.equal(state.consoleLog.value.size, 0);
+  stream.onLine('new');
+  pending.resolve();
+  await request;
+  assert.deepEqual(Array.from(state.logLines.value), ['new']);
+  assert.equal(streams.length, 1);
+  assert.equal(stream.closed, false);
+});
+
+test('stale console confirmation cannot clear later output after reset or stream failure', async () => {
+  let clears = 0;
+  const { state, streams, confirmations } = harness({
+    getSourceModLogs: consoleOnly,
+    api: { clearConsoleLog: () => { clears++; } },
+  });
+  await state.loadFileList();
+  state.selectFile(consoleTarget);
+  state.clearConsoleLog();
+  streams[0].onEvent('reset');
+  await confirmations[0].onOk();
+  state.clearConsoleLog();
+  streams[0].onError('lost');
+  await confirmations[1].onOk();
+  assert.equal(clears, 0);
+});
+
+test('unavailable closes the console and a pending refresh cannot restore it', async () => {
+  const pending = deferred();
+  let first = true;
+  const { state, streams } = harness({ getSourceModLogs: () => first ? consoleOnly() : pending.promise });
+  await state.loadFileList();
+  state.selectFile(consoleTarget);
+  first = false;
+  const request = state.loadFileList();
+  streams[0].onEvent('unavailable');
+  pending.resolve(consoleOnly());
+  await request;
+  assert.equal(state.consoleLog.value, undefined);
+  assert.equal(state.selectedFile.value, '');
+  assert.equal(streams[0].closed, true);
+});
+
+test('SourceMod deletion and stale console events cannot affect the other console.log', async () => {
+  const smFile = { ...file('console.log'), category: 'other', deletable: true };
+  const { state, streams, confirmations } = harness({
+    getSourceModLogs: () => ({ ...consoleOnly(), installed: true, categories: { other: [smFile] } }),
+    api: { deleteSourceModLogs: async () => ({ deleted: [smFile.name], skipped: [], failed: [], freed_bytes: 10 }) },
+  });
+  await state.loadFileList();
+  state.selectFile(consoleTarget);
+  state.deleteSelectedLog();
+  assert.equal(confirmations.length, 0);
+  assert.equal(state.selectedSourceModLog.value, null);
+  state.cleanupPreview.value = { count: 1, candidates: [smFile] };
+  await state.confirmCleanup();
+  assert.equal(state.isConsole.value, true);
+  assert.equal(streams[0].closed, false);
+  state.selectFile('console.log');
+  streams[1].onLine('SourceMod');
+  streams[0].onEvent('reset');
+  streams[0].onEvent('unavailable');
+  assert.equal(state.isConsole.value, false);
+  assert.equal(state.selectedSourceModLog.value, smFile);
+  assert.deepEqual(Array.from(state.logLines.value), ['SourceMod']);
+  assert.equal(state.consoleLog.value.size, 30);
+});
 
 test('selecting a mobile file focuses its reader without changing desktop expansion state', () => {
   const { state, streams } = harness();

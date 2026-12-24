@@ -289,6 +289,26 @@ func TestDeleteSourceModLogsRejectsSymlink(t *testing.T) {
 	}
 }
 
+func TestSourceModLogsExcludeConsoleAliases(t *testing.T) {
+	dir := setupSourceModLogTestDir(t)
+	now := time.Now()
+	old := now.Add(-24 * time.Hour)
+	writeSourceModLogTestFile(t, consts.GamePath, "console.log", "private", old)
+	writeSourceModLogTestFile(t, dir, "console.log", "separate", old)
+	if err := os.Link(filepath.Join(consts.GamePath, "console.log"), filepath.Join(dir, "alias.log")); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	scan, err := ScanSourceModLogs(now)
+	if err != nil || len(scan.Files) != 1 || scan.Files[0].Name != "console.log" {
+		t.Fatalf("listed console alias or lost independent log: %+v, %v", scan, err)
+	}
+	target := SourceModLogDeleteTarget{Name: "alias.log", Version: sourceModLogVersion(ConsoleLogIdentity())}
+	result, err := DeleteSourceModLogs(now, []SourceModLogDeleteTarget{target})
+	if err != nil || len(result.Skipped) != 1 || result.Skipped[0].Reason != "protected" {
+		t.Fatalf("console alias not protected: %+v, %v", result, err)
+	}
+}
+
 func TestValidateSourceModLogName(t *testing.T) {
 	valid := []string{"plugin.log", "插件日志.LOG", "name..part.log"}
 	for _, name := range valid {

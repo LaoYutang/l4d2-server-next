@@ -295,6 +295,7 @@ func main() {
 		logs.POST("/list", controller.ListSourceModLogs)
 		logs.POST("/cleanup/preview", controller.PreviewSourceModLogCleanup)
 		logs.POST("/delete", controller.DeleteSourceModLogs)
+		logs.POST("/console/clear", controller.ClearConsoleLog)
 	}
 	router.GET("/logs/stream", middlewares.Auth(), controller.StreamSourceModLog)
 

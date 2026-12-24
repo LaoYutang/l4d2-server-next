@@ -23,6 +23,12 @@ type LogListResponse struct {
 	Installed  bool                                `json:"installed"`
 	Message    string                              `json:"message,omitempty"`
 	Categories map[string][]logic.SourceModLogFile `json:"categories,omitempty"`
+	Console    *consoleLogInfo                     `json:"console,omitempty"`
+}
+
+type consoleLogInfo struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
 }
 
 type sourceModLogDeleteRequest struct {
@@ -50,11 +56,18 @@ func ListSourceModLogs(c *gin.Context) {
 		FailWithError(c, http.StatusInternalServerError, "读取日志目录失败: %v", err)
 		return
 	}
+	result := LogListResponse{Installed: scan.Installed}
+	if c.GetString("role") == middlewares.RoleAdmin {
+		if file, err := logic.OpenConsoleLog(c.Request.Context()); err == nil {
+			defer file.Close()
+			if info, err := file.Stat(); err == nil {
+				result.Console = &consoleLogInfo{Name: "console.log", Size: info.Size()}
+			}
+		}
+	}
 	if !scan.Installed {
-		c.JSON(http.StatusOK, LogListResponse{
-			Installed: false,
-			Message:   "请安装 SourceMod",
-		})
+		result.Message = "请安装 SourceMod"
+		c.JSON(http.StatusOK, result)
 		return
 	}
 
@@ -67,14 +80,32 @@ func ListSourceModLogs(c *gin.Context) {
 		categories[file.Category] = append(categories[file.Category], file)
 	}
 
-	c.JSON(http.StatusOK, LogListResponse{
-		Installed:  true,
-		Categories: categories,
-	})
+	result.Categories = categories
+	c.JSON(http.StatusOK, result)
+}
+
+func ClearConsoleLog(c *gin.Context) {
+	defer LogOp(c, "清空游戏控制台日志 console.log")()
+	if !requireLogAdmin(c) {
+		return
+	}
+	if c.Request.ContentLength != 0 || c.Request.URL.RawQuery != "" {
+		c.String(http.StatusBadRequest, "清空控制台日志不接收参数")
+		return
+	}
+	if err := logic.ClearConsoleLog(c.Request.Context()); err != nil {
+		if errors.Is(err, logic.ErrConsoleLogUnavailable) {
+			c.String(http.StatusNotFound, err.Error())
+			return
+		}
+		FailWithError(c, http.StatusConflict, "无法清空 console.log，请检查文件占用和写入权限")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
 func PreviewSourceModLogCleanup(c *gin.Context) {
-	if !requireSourceModLogAdmin(c) {
+	if !requireLogAdmin(c) {
 		return
 	}
 
@@ -96,7 +127,7 @@ func PreviewSourceModLogCleanup(c *gin.Context) {
 }
 
 func DeleteSourceModLogs(c *gin.Context) {
-	if !requireSourceModLogAdmin(c) {
+	if !requireLogAdmin(c) {
 		return
 	}
 
@@ -119,9 +150,8 @@ func DeleteSourceModLogs(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
-func requireSourceModLogAdmin(c *gin.Context) bool {
-	role, _ := c.Get("role")
-	if role != "admin" {
+func requireLogAdmin(c *gin.Context) bool {
+	if c.GetString("role") != middlewares.RoleAdmin {
 		c.String(http.StatusForbidden, "仅管理员可以管理日志文件")
 		return false
 	}
@@ -148,6 +178,28 @@ func sourceModLogDeleteAuditDetail(files []logic.SourceModLogDeleteTarget) strin
 }
 
 func StreamSourceModLog(c *gin.Context) {
+	switch c.Query("source") {
+	case "console":
+		if !requireLogAdmin(c) {
+			return
+		}
+		if _, present := c.GetQuery("file"); present {
+			c.String(http.StatusBadRequest, "控制台日志不接收文件名")
+			return
+		}
+		file, err := logic.OpenConsoleLog(c.Request.Context())
+		if err != nil {
+			c.String(http.StatusNotFound, logic.ErrConsoleLogUnavailable.Error())
+			return
+		}
+		defer file.Close()
+		streamLog(c, file, true)
+		return
+	case "", "sourcemod":
+	default:
+		c.String(http.StatusBadRequest, "无效的日志来源")
+		return
+	}
 	if err := middlewares.RevalidateAuth(c); err != nil {
 		authCodeError(c, err)
 		return
@@ -185,10 +237,19 @@ func StreamSourceModLog(c *gin.Context) {
 		return
 	}
 	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) || os.SameFile(opened, logic.ConsoleLogIdentity()) {
+		c.String(http.StatusNotFound, "log file not found")
+		return
+	}
+	streamLog(c, file, false)
+}
 
+func streamLog(c *gin.Context, file *os.File, console bool) {
 	// Set SSE headers
 	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Accel-Buffering", "no")
 	c.Header("Connection", "keep-alive")
 
 	flusher, ok := c.Writer.(http.Flusher)
@@ -197,104 +258,98 @@ func StreamSourceModLog(c *gin.Context) {
 		return
 	}
 
-	const maxHistory = 200 * 1024
-
+	generation := logic.ConsoleLogGeneration()
 	fileInfo, err := file.Stat()
 	if err != nil {
 		c.String(http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	// Send recent history (last 200KB), starting from a line boundary
-	if fileInfo.Size() > maxHistory {
-		startPos := fileInfo.Size() - maxHistory
-		file.Seek(startPos, io.SeekStart)
-
-		// Discard until we hit a newline to start at a clean line boundary
-		buf := make([]byte, 1)
-		for {
-			n, err := file.Read(buf)
-			if n > 0 && buf[0] == '\n' {
-				break
-			}
-			if err != nil {
-				file.Seek(0, io.SeekStart)
-				break
-			}
-		}
-	}
-
-	scanner := bufio.NewScanner(file)
-	// Increase buffer to handle very long lines
-	const maxCapacity = 1024 * 1024 // 1MB
-	buf := make([]byte, maxCapacity)
-	scanner.Buffer(buf, maxCapacity)
-
-	var historyLines []string
-	for scanner.Scan() {
-		historyLines = append(historyLines, scanner.Text())
-	}
-	if err := scanner.Err(); err != nil {
-		sendSSELine(c, fmt.Sprintf("读取日志失败: %v", err), flusher)
+	// Use the same snapshot boundary for history and subsequent reads so
+	// writes arriving during the initial response are not skipped.
+	pos := fileInfo.Size()
+	history, err := recentLogLines(file, pos)
+	if err != nil {
+		c.String(http.StatusInternalServerError, "读取日志失败")
 		return
 	}
-
-	// Only send last 200 lines to avoid overwhelming the frontend
-	if len(historyLines) > 200 {
-		historyLines = historyLines[len(historyLines)-200:]
+	flusher.Flush()
+	for _, line := range history {
+		if c.Request.Context().Err() != nil || (console && generation != logic.ConsoleLogGeneration()) {
+			break
+		}
+		sendSSELine(c, decodeLogLine(line), flusher)
 	}
-	for _, line := range historyLines {
-		sendSSELine(c, decodeLogLine([]byte(line)), flusher)
-	}
-
-	// Now seek to end and watch for new content
-	file.Seek(0, io.SeekEnd)
-
+	nextCheck := time.Now().Add(5 * time.Second)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-ticker.C:
+		case now := <-ticker.C:
 			if err := middlewares.RevalidateAuth(c); err != nil {
 				c.SSEvent("auth-expired", gin.H{"message": "授权已失效"})
 				flusher.Flush()
 				return
 			}
+			if console && !now.Before(nextCheck) {
+				if !logic.ConsoleLogActive(c.Request.Context(), file) {
+					c.SSEvent("unavailable", gin.H{})
+					flusher.Flush()
+					return
+				}
+				nextCheck = now.Add(5 * time.Second)
+			}
+			currentGeneration := logic.ConsoleLogGeneration()
 			info, err := file.Stat()
 			if err != nil {
+				sendSSELine(c, "读取日志失败", flusher)
+				return
+			}
+			if info.Size() < pos || (console && generation != currentGeneration) {
+				pos = 0
+				generation = currentGeneration
+				if console {
+					c.SSEvent("reset", gin.H{})
+					flusher.Flush()
+				}
+			}
+			if info.Size() <= pos {
 				continue
 			}
-
-			currentPos, err := file.Seek(0, io.SeekCurrent)
-			if err != nil {
-				continue
-			}
-
-			// Handle file truncation (e.g. log rotation)
-			if info.Size() < currentPos {
-				file.Seek(0, io.SeekStart)
-				currentPos = 0
-			}
-
-			if info.Size() <= currentPos {
-				continue // No new content
-			}
-
-			// Create a new scanner from current position to read new lines.
-			// Scanner cannot resume after EOF, so we recreate it each tick.
-			s := bufio.NewScanner(file)
-			s.Buffer(make([]byte, maxCapacity), maxCapacity)
+			s := bufio.NewScanner(io.NewSectionReader(file, pos, info.Size()-pos))
+			s.Buffer(nil, 1024*1024)
 			for s.Scan() {
-				line := s.Text()
-				sendSSELine(c, decodeLogLine([]byte(line)), flusher)
+				if c.Request.Context().Err() != nil || (console && generation != logic.ConsoleLogGeneration()) {
+					break
+				}
+				sendSSELine(c, decodeLogLine(s.Bytes()), flusher)
 			}
+			pos = info.Size()
 			if err := s.Err(); err != nil {
 				sendSSELine(c, fmt.Sprintf("读取日志失败: %v", err), flusher)
-				continue
 			}
 		case <-c.Request.Context().Done():
 			return
 		}
 	}
+}
+
+func recentLogLines(file *os.File, size int64) ([][]byte, error) {
+	const maxHistory = 200 * 1024
+	start := max(0, size-maxHistory)
+	buf := make([]byte, size-start)
+	n, err := file.ReadAt(buf, start)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	buf = buf[:n]
+	if start > 0 {
+		_, buf, _ = bytes.Cut(buf, []byte{'\n'})
+	}
+	if len(buf) == 0 {
+		return nil, nil
+	}
+	lines := bytes.Split(bytes.TrimSuffix(buf, []byte{'\n'}), []byte{'\n'})
+	return lines[max(0, len(lines)-200):], nil
 }

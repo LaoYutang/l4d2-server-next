@@ -63,6 +63,8 @@ export interface LogStream {
   close: () => void;
 }
 
+export type LogStreamTarget = string | { source: 'console' };
+
 export type MapUploadProgressEvent =
   | {
       phase: 'uploading';
@@ -96,6 +98,7 @@ export interface SourceModLogListResponse {
   installed: boolean;
   message?: string;
   categories?: Record<SourceModLogCategory, SourceModLogFile[]>;
+  console?: { name: 'console.log'; size: number };
 }
 
 export interface SourceModLogCleanupFilter {
@@ -2177,6 +2180,11 @@ class ApiService {
     return response.json();
   }
 
+  async clearConsoleLog(): Promise<void> {
+    const response = await this.post('/logs/console/clear', null);
+    if (!response.ok) throw new Error(await response.text());
+  }
+
   async previewSourceModLogCleanup(
     filter: SourceModLogCleanupFilter
   ): Promise<SourceModLogCleanupPreview> {
@@ -2264,12 +2272,17 @@ class ApiService {
   }
 
   streamLog(
-    filename: string,
+    target: LogStreamTarget,
     onLine: (line: string) => void,
-    onError: (err: string) => void
+    onError: (err: string) => void,
+    onConsoleEvent?: (event: 'reset' | 'unavailable') => void
   ): LogStream {
     const urlObj = new URL('/logs/stream', window.location.origin);
-    urlObj.searchParams.append('file', filename);
+    if (typeof target === 'string') {
+      urlObj.searchParams.set('file', target);
+    } else {
+      urlObj.searchParams.set('source', target.source);
+    }
 
     const controller = new AbortController();
     let closed = false;
@@ -2286,15 +2299,19 @@ class ApiService {
     };
 
     const handleSSEEvent = (eventText: string) => {
-
-      if (eventText.split('\n').some((line) => line.trim() === 'event:auth-expired' || line.trim() === 'event: auth-expired')) {
+      if (closed) return;
+      const lines = eventText.split('\n');
+      const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
+      if (event === 'auth-expired') {
         controller.abort();
         this.handleResponseError(401);
         return;
       }
-      const dataText = eventText
-        .replace(/\r\n/g, '\n')
-        .split('\n')
+      if (typeof target !== 'string' && (event === 'reset' || event === 'unavailable')) {
+        onConsoleEvent?.(event);
+        return;
+      }
+      const dataText = lines
         .filter((line) => line.startsWith('data:'))
         .map((line) => line.slice(5).trimStart())
         .join('\n');
@@ -2311,6 +2328,10 @@ class ApiService {
     })
       .then(async (response) => {
         this.handleResponseError(response.status);
+        if (response.status === 404 && typeof target !== 'string') {
+          if (!closed) onConsoleEvent?.('unavailable');
+          return;
+        }
         if (!response.ok) throw new Error(await response.text());
         if (!response.body) throw new Error('浏览器不支持日志流');
 
@@ -2322,7 +2343,7 @@ class ApiService {
           const { value, done } = await reader.read();
           if (done) break;
 
-          buffer += decoder.decode(value, { stream: true });
+          buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
           let eventEnd = buffer.indexOf('\n\n');
           while (eventEnd !== -1) {
             const eventText = buffer.slice(0, eventEnd);
@@ -2335,6 +2356,9 @@ class ApiService {
         buffer += decoder.decode();
         if (buffer.trim()) {
           handleSSEEvent(buffer);
+        }
+        if (!closed && typeof target !== 'string') {
+          onError('日志连接已断开，请重试');
         }
       })
       .catch((e: any) => {

@@ -2,6 +2,7 @@
 package rcon
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -37,11 +38,30 @@ type packet struct {
 
 // Dial connects to the server and authenticates with the supplied password.
 func Dial(address, password string) (*Conn, error) {
-	conn, err := net.DialTimeout("tcp", address, defaultTimeout)
+	return dial(context.Background(), address, password)
+}
+
+// ExecuteContext bounds the entire one-shot request, including dial and authentication.
+func ExecuteContext(ctx context.Context, address, password, command string) (string, error) {
+	client, err := dial(ctx, address, password)
+	if err != nil {
+		return "", err
+	}
+	defer client.Close()
+	stop := context.AfterFunc(ctx, func() { client.Close() })
+	defer stop()
+	return client.Execute(command)
+}
+
+func dial(ctx context.Context, address, password string) (*Conn, error) {
+	dialer := net.Dialer{Timeout: defaultTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return nil, fmt.Errorf("rcon: connect: %w", err)
 	}
 	client := &Conn{conn: conn, timeout: defaultTimeout}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	if err := client.authenticate(password); err != nil {
 		_ = conn.Close()
 		return nil, err

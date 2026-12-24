@@ -80,6 +80,13 @@ func SourceModLogsDir() string {
 	return filepath.Join(consts.GamePath, "addons", "sourcemod", "logs")
 }
 
+// A hard link or bind mount must not expose the admin-only console through
+// the guest-readable SourceMod endpoints. Independent namesakes are valid.
+func ConsoleLogIdentity() os.FileInfo {
+	info, _ := os.Lstat(filepath.Join(consts.GamePath, consoleFileName))
+	return info
+}
+
 func ValidateSourceModLogName(name string) error {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00:") {
 		return ErrInvalidSourceModLogName
@@ -123,6 +130,7 @@ func scanSourceModLogsDir(logsDir string, now time.Time) ([]SourceModLogFile, er
 	}
 
 	files := make([]SourceModLogFile, 0, len(entries))
+	console := ConsoleLogIdentity()
 	for _, entry := range entries {
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
@@ -132,7 +140,7 @@ func scanSourceModLogsDir(logsDir string, now time.Time) ([]SourceModLogFile, er
 		}
 
 		info, infoErr := entry.Info()
-		if infoErr != nil || !info.Mode().IsRegular() {
+		if infoErr != nil || !info.Mode().IsRegular() || os.SameFile(info, console) {
 			continue
 		}
 		files = append(files, buildSourceModLogFile(entry.Name(), info, now))
@@ -336,6 +344,12 @@ func deleteSourceModLogs(
 		if !info.Mode().IsRegular() {
 			result.Skipped = append(result.Skipped, SourceModLogDeleteIssue{
 				Name: target.Name, Reason: "invalid_type", Message: "只允许删除普通日志文件",
+			})
+			continue
+		}
+		if os.SameFile(info, ConsoleLogIdentity()) {
+			result.Skipped = append(result.Skipped, SourceModLogDeleteIssue{
+				Name: target.Name, Reason: "protected", Message: "游戏控制台日志不参与清理",
 			})
 			continue
 		}
