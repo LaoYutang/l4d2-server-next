@@ -40,9 +40,11 @@ jobs:
             type=raw,value=latest
             type=ref,event=tag
 
-      - name: Normalize plugins timestamp
+      - name: Normalize plugin and static resource timestamps
         run: |
-          find ./plugins -exec touch -t 202001010000 {} +
+          TZ=UTC find ./plugins ./backend/preset.yaml \
+            ./backend/ip2region_v4.xdb ./backend/ip2region_v6.xdb \
+            -exec touch -t 202001010000 {} +
 
       - name: Build Manager and Push Docker image
         uses: docker/build-push-action@v7
