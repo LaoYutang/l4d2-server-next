@@ -21,11 +21,12 @@ const backupFileMode = 0644
 var backupMutex sync.Mutex
 
 type BackupCvar struct {
-	Value       string `yaml:"value" json:"value"`
-	Default     string `yaml:"default,omitempty" json:"default,omitempty"`
-	Min         string `yaml:"min,omitempty" json:"min,omitempty"`
-	Max         string `yaml:"max,omitempty" json:"max,omitempty"`
-	Description string `yaml:"description,omitempty" json:"description,omitempty"`
+	Value         string  `yaml:"value" json:"value"`
+	OriginalValue *string `yaml:"-" json:"original_value,omitempty"`
+	Default       string  `yaml:"default,omitempty" json:"default,omitempty"`
+	Min           string  `yaml:"min,omitempty" json:"min,omitempty"`
+	Max           string  `yaml:"max,omitempty" json:"max,omitempty"`
+	Description   string  `yaml:"description,omitempty" json:"description,omitempty"`
 }
 
 type BackupPluginConfig struct {
@@ -184,10 +185,52 @@ func GetBackupPluginsDetail(name string) ([]BackupPlugin, error) {
 	if err != nil {
 		return nil, err
 	}
-	if entry.Plugins == nil {
+	if len(entry.Plugins) == 0 {
 		return []BackupPlugin{}, nil
 	}
+	// The package may have changed since the backup. Only annotate saved rows.
+	store, err := os.OpenRoot(getStorePath())
+	if err != nil {
+		return entry.Plugins, nil
+	}
+	defer store.Close()
+	for _, plugin := range entry.Plugins {
+		for _, cfg := range plugin.Configs {
+			addBackupOriginalValues(store, plugin.Name, cfg)
+		}
+	}
 	return entry.Plugins, nil
+}
+
+func addBackupOriginalValues(store *os.Root, plugin string, cfg BackupPluginConfig) {
+	// Both names can come from imported YAML.
+	if len(cfg.Cvars) == 0 || validatePluginName(plugin) != nil ||
+		!strings.HasSuffix(cfg.Name, ".cfg") || strings.ContainsAny(cfg.Name, "/\\") {
+		return
+	}
+	// Match getStoreOriginalConfigs: a readable flat-layout file takes precedence.
+	for _, dir := range []string{"", "left4dead2"} {
+		p := filepath.Join(plugin, dir, sourceModConfigDir, cfg.Name)
+		if checkPluginFile(store, p, false) != nil {
+			continue
+		}
+		f, err := store.Open(p)
+		if err != nil {
+			continue
+		}
+		cvars, err := parseSourceModConfig(f)
+		f.Close()
+		if err != nil {
+			continue
+		}
+		for _, original := range cvars {
+			if saved, ok := cfg.Cvars[original.Name]; ok {
+				saved.OriginalValue = &original.Value
+				cfg.Cvars[original.Name] = saved
+			}
+		}
+		return
+	}
 }
 
 func GetBackupAdminsDetail(name string) ([]BackupAdmin, error) {
