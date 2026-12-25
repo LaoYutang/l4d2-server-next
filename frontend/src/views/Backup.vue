@@ -30,7 +30,7 @@
 
   interface BackupPluginConfig {
     name: string;
-    cvars: Record<string, { value: string; default?: string; description?: string }>;
+    cvars: Record<string, { value: string; original_value?: string }>;
   }
 
   interface BackupPlugin {
@@ -111,13 +111,15 @@
     if (!file) throw new Error('备份中不存在此文件');
     return { ...file, size: 0, editable: false, bom: file.bom || false, newline: file.newline || 'lf', revision: '' };
   };
-  const pluginCfgRows = ref<{ file: string; cvar: string; current: string; default: string }[]>([]);
+  type PluginCfgRow = { file: string; cvar: string; original: string; value: string };
+  const pluginCfgRows = ref<PluginCfgRow[]>([]);
+  const displayCfgValue = (value?: string) => value === '' ? '（空值）' : (value ?? '未知');
 
   const pluginCfgColumns = [
     { title: '配置文件', dataIndex: 'file', key: 'file', width: 180 },
     { title: 'Cvar 名称', dataIndex: 'cvar', key: 'cvar' },
-    { title: '默认值', dataIndex: 'default', key: 'default', width: 100 },
-    { title: '当前值', dataIndex: 'current', key: 'current', width: 100 },
+    { title: '原始值', dataIndex: 'original', key: 'original', width: 100 },
+    { title: '备份值', dataIndex: 'value', key: 'value', width: 100 },
   ];
 
   const pluginListColumns = [
@@ -132,14 +134,14 @@
       textConfigOpen.value = true;
       return;
     }
-    const rows: { file: string; cvar: string; current: string; default: string }[] = [];
+    const rows: PluginCfgRow[] = [];
     for (const cfg of plugin.configs || []) {
       for (const [cvarName, cvar] of Object.entries(cfg.cvars || {})) {
         rows.push({
           file: cfg.name,
           cvar: cvarName,
-          current: cvar.value ?? '',
-          default: cvar.default ?? '-',
+          original: displayCfgValue(cvar.original_value),
+          value: displayCfgValue(cvar.value),
         });
       }
     }
@@ -867,6 +869,9 @@
       :width="cfgModalWidth"
       @cancel="pluginCfgOpen = false"
     >
+      <p class="mb-3 text-gray-500 dark:text-gray-400">
+        原始值取自当前插件包的 CFG，可能与备份时不同。
+      </p>
       <a-table
         :columns="pluginCfgColumns"
         :data-source="pluginCfgRows"

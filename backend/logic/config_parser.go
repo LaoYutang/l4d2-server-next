@@ -3,6 +3,7 @@ package logic
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -52,9 +53,12 @@ func ParseSourceModConfig(path string) ([]CvarConfig, error) {
 		return nil, err
 	}
 	defer file.Close()
+	return parseSourceModConfig(file)
+}
 
+func parseSourceModConfig(r io.Reader) ([]CvarConfig, error) {
 	var cvars []CvarConfig
-	scanner := bufio.NewScanner(file)
+	scanner := bufio.NewScanner(r)
 
 	var commentBuffer []string
 
