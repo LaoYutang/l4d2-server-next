@@ -125,6 +125,7 @@
         <a-button
           v-if="active"
           danger
+          class="!flex !items-center !justify-center"
           :loading="pending === 'stop' || state === 'stopping'"
           @click="run('stop')"
         >
@@ -134,6 +135,7 @@
         <a-button
           v-else-if="expanded"
           type="primary"
+          class="!flex !items-center !justify-center"
           :disabled="!report || unavailable || pending === 'status'"
           :loading="pending === 'start'"
           @click="run('start')"
