@@ -203,6 +203,9 @@ func main() {
 		monitor.POST("/status", controller.GetMonitorStatus)
 		monitor.POST("/config", controller.GetMonitorConfig)
 		monitor.POST("/history", controller.GetMonitorHistory)
+		monitor.POST("/thread/status", controller.GetThreadMonitorStatus)
+		monitor.POST("/thread/start", controller.StartThreadMonitor)
+		monitor.POST("/thread/stop", controller.StopThreadMonitor)
 	}
 
 	playerStats := router.Group("/player-stats", middlewares.Auth())

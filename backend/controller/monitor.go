@@ -5,6 +5,7 @@ import (
 	"l4d2-manager-next/consts"
 	"l4d2-manager-next/db"
 	"l4d2-manager-next/logic"
+	"l4d2-manager-next/middlewares"
 	"l4d2-manager-next/model"
 	"net/http"
 	"os"
@@ -222,7 +223,8 @@ func GetMonitorStatus(c *gin.Context) {
 
 func GetMonitorConfig(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
-		"history_enabled": logic.IsMonitorHistoryEnabled() && db.DB != nil,
+		"history_enabled":               logic.IsMonitorHistoryEnabled() && db.DB != nil,
+		"thread_cpu_platform_supported": c.GetString("role") == middlewares.RoleAdmin && logic.ThreadMonitorPlatformSupported(),
 	})
 }
 

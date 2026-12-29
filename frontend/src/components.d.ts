@@ -93,5 +93,7 @@ declare module 'vue' {
     SteamCDNSetting: typeof import('./components/settings/SteamCDNSetting.vue')['default']
     SteamPlayerModal: typeof import('./components/SteamPlayerModal.vue')['default']
     TextFileEditorModal: typeof import('./components/TextFileEditorModal.vue')['default']
+    ThreadCpuMonitor: typeof import('./components/ThreadCpuMonitor.vue')['default']
+    ThreadCpuTrends: typeof import('./components/ThreadCpuTrends.vue')['default']
   }
 }

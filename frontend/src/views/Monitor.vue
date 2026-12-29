@@ -191,6 +191,8 @@
         </div>
       </div>
     </div>
+
+    <ThreadCpuMonitor v-if="isAdmin && threadCpuPlatformSupported && viewMode === 'realtime'" />
   </div>
 </template>
 
@@ -224,6 +226,7 @@
     CanvasRenderer,
   ]);
 
+  import ThreadCpuMonitor from '../components/ThreadCpuMonitor.vue';
   import { useThemeStore } from '../stores/theme';
   import { useMonitorStore } from '../stores/monitor';
   import { useAuthStore } from '../stores/auth';
@@ -237,6 +240,7 @@
   const {
     isMonitoring,
     historyEnabled,
+    threadCpuPlatformSupported,
     historyLoading,
     viewMode,
     timestamps,
@@ -614,10 +618,17 @@
     chart.off('brushEnd');
   };
 
+  let chartObserver: ResizeObserver | undefined;
   onMounted(() => {
     fetchConfig();
     initCharts();
-    window.addEventListener('resize', handleResize);
+    // 滚动条和侧栏变化也会改变四张图的可用宽度。
+    if (cpuChartRef.value && typeof ResizeObserver !== 'undefined') {
+      chartObserver = new ResizeObserver(handleResize);
+      chartObserver.observe(cpuChartRef.value);
+    } else {
+      window.addEventListener('resize', handleResize);
+    }
   });
 
   const handleResize = () => {
@@ -630,6 +641,7 @@
   onUnmounted(() => {
     // Do NOT stop monitor here to keep it running in background
     // stopMonitor();
+    chartObserver?.disconnect();
     window.removeEventListener('resize', handleResize);
 
     if (cpuChart) {
