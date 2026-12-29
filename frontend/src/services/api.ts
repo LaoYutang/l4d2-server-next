@@ -572,6 +572,50 @@ export interface PlayerStatsConfig {
 
 export interface MonitorConfig {
   history_enabled: boolean;
+  thread_cpu_platform_supported: boolean;
+}
+
+export interface ThreadCpuStats {
+  avg_cpu: number | null;
+  p95_cpu: number | null;
+  peak_cpu: number | null;
+  ge80_ratio: number | null;
+  ge95_ratio: number | null;
+  ge80_count: number;
+  ge95_count: number;
+  valid: number;
+  invalid: number;
+  missed: number;
+  overruns: number;
+  wait_ms_per_second: number | null;
+  coverage_percent: number;
+}
+
+export interface ThreadCpuPoint extends ThreadCpuStats {
+  seq: number;
+}
+
+export interface ThreadCpuReport {
+  supported: boolean;
+  reason: string;
+  task_id: string;
+  status: 'idle' | 'probing' | 'running' | 'stopping' | 'completed' | 'stopped' | 'interrupted' | 'failed';
+  message: string;
+  duration_seconds: number;
+  interval_ms: number;
+  elapsed_ms: number;
+  started_at: number;
+  target: {
+    pid: number;
+    tid: number;
+    tick_rate: number;
+    identity: string;
+    quota: string;
+  };
+  summary: ThreadCpuStats;
+  points: ThreadCpuPoint[];
+  system_cpu: number | null;
+  steal: number | null;
 }
 
 export interface VpkTrimConfig {
@@ -2450,6 +2494,29 @@ class ApiService {
   async getMonitorConfig(): Promise<MonitorConfig> {
     const response = await this.post('/monitor/config');
     if (!response.ok) throw new Error(await response.text());
+    return response.json();
+  }
+
+  async getThreadCpuStatus(
+    signal: AbortSignal,
+    cursor?: { task_id: string; after_seq: number }
+  ): Promise<ThreadCpuReport> {
+    const response = await this.post('/monitor/thread/status', cursor ?? null, signal);
+    // 结果过期、游戏实例重启或其他管理员已发起新检测时，重新读取当前任务。
+    if (response.status === 404 && cursor) return this.getThreadCpuStatus(signal);
+    if (!response.ok) throw new Error(await this.readErrorMessage(response));
+    return response.json();
+  }
+
+  async startThreadCpuTest(signal: AbortSignal): Promise<ThreadCpuReport> {
+    const response = await this.post('/monitor/thread/start', null, signal);
+    if (!response.ok) throw new Error(await this.readErrorMessage(response));
+    return response.json();
+  }
+
+  async stopThreadCpuTest(taskId: string, signal: AbortSignal): Promise<ThreadCpuReport> {
+    const response = await this.post('/monitor/thread/stop', { task_id: taskId }, signal);
+    if (!response.ok) throw new Error(await this.readErrorMessage(response));
     return response.json();
   }
 

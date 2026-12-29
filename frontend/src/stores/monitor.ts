@@ -7,6 +7,7 @@ export const useMonitorStore = defineStore('monitor', () => {
   const isMonitoring = ref(false);
   const timer = ref<any>(null);
   const historyEnabled = ref(false);
+  const threadCpuPlatformSupported = ref(false);
   const viewMode = ref<'realtime' | '1h' | '24h' | '3d'>('realtime');
 
   // Realtime Data Storage (Max 600)
@@ -89,8 +90,11 @@ export const useMonitorStore = defineStore('monitor', () => {
     try {
       const config = await api.getMonitorConfig();
       setHistoryEnabled(config.history_enabled);
+      // 仅由服务端声明平台能力，Docker 或进程临时不可用由检测卡片单独提示。
+      threadCpuPlatformSupported.value = config.thread_cpu_platform_supported === true;
     } catch (e) {
       console.error('Failed to fetch monitor config', e);
+      threadCpuPlatformSupported.value = false;
       setHistoryEnabled(false);
     }
   };
@@ -266,6 +270,7 @@ export const useMonitorStore = defineStore('monitor', () => {
   return {
     isMonitoring,
     historyEnabled,
+    threadCpuPlatformSupported,
     historyLoading,
     viewMode,
     timestamps,
