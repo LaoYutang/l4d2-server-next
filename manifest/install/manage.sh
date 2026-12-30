@@ -6,7 +6,7 @@
 set -o pipefail
 
 # ─── 常量 ───
-readonly SCRIPT_VERSION="1.2.2"
+readonly SCRIPT_VERSION="1.3.0"
 readonly BASE_DIR="/data/l4d2"
 readonly CONFIG_DIR="${BASE_DIR}/.config"
 readonly INSTANCE_DIR="${CONFIG_DIR}/instances"
@@ -501,6 +501,11 @@ pull_image() {
     # 如本地有相同镜像的其他 registry 标签，先静默迁移（不影响正常更新拉取）
     ensure_image_tag "$image" > /dev/null 2>&1 || true
 
+    pull_image_ref "$full_image" "$display_name"
+}
+
+pull_image_ref() {
+    local full_image="$1" display_name="$2"
     print_info "正在拉取 ${display_name}: ${full_image}"
     echo ""
     if docker pull "$full_image"; then
@@ -511,6 +516,97 @@ pull_image() {
         print_error "${display_name} 拉取失败，请检查网络或镜像源配置"
         return 1
     fi
+}
+
+prune_dangling_images() {
+    print_info "正在清理 dangling 镜像..."
+    if docker image prune -f > /dev/null 2>&1; then
+        print_success "dangling 镜像清理完成"
+    else
+        print_warn "dangling 镜像清理失败，可手动执行: docker image prune -f"
+    fi
+}
+
+# 使用容器内的回环地址，避免宿主机端口映射、访问控制或 HTTP 代理影响探测。
+verify_manager() {
+    local service="$1" container="$2" expected="$3" state reply attempt
+    local version_pattern='^\{[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([^"[:space:]]+)"[[:space:]]*\}$'
+
+    state=$(docker inspect --format '{{.State.Status}} {{.Image}}' "$container") ||
+        fatal_error "无法检查 [$service] 容器，已跳过镜像清理。"
+    [[ "$state" == "running $expected" ]] ||
+        fatal_error "[$service] 未运行或镜像不匹配（实际 $state，目标 $expected），已跳过镜像清理。"
+
+    for ((attempt=1; attempt<=10; attempt++)); do
+        if reply=$(docker exec "$container" busybox wget -Y off -q -T 2 -O - --post-data='' \
+            http://127.0.0.1:27020/getVersion) && [[ "$reply" =~ $version_pattern ]]; then
+            print_success "[$service] 已就绪，版本 ${BASH_REMATCH[1]}"
+            return 0
+        fi
+        (( attempt == 10 )) || sleep 1
+    done
+    fatal_error "[$service] 未通过 /getVersion 就绪检查，已跳过镜像清理。请检查容器日志。"
+}
+
+update_all_managers() {
+    require_docker || return 1
+    [[ -f "$COMPOSE_FILE" ]] || fatal_error "未找到 Compose 配置：$COMPOSE_FILE"
+    print_section "一键更新所有面板"
+    print_warn "所有面板可能短暂中断，已停止的面板也会启动。游戏服保持原状。"
+    print_warn "请先等待下载、上传、导入和导出任务完成，重启可能中断任务。"
+    print_info "更新成功后将清理本机所有 dangling 镜像。"
+    if ! confirm "确认更新所有面板" "n"; then
+        print_warn "已取消更新"
+        return 1
+    fi
+
+    cd "$BASE_DIR" || fatal_error "无法进入部署目录：$BASE_DIR"
+    # 覆盖宿主环境可能启用的自动清理，避免 up 移除项目内的其他容器。
+    local -x COMPOSE_REMOVE_ORPHANS=false
+    local compose=(docker compose -f "$COMPOSE_FILE") managers=()
+    local -A images=() image_ids=()
+    local services service image container
+    # 只处理有配置的面板。实例编号可能不连续，不能根据实例数量推算服务名。
+    services=$("${compose[@]}" config --services) || fatal_error "无法解析 Compose 服务，已停止更新。"
+    while IFS= read -r service; do
+        [[ "$service" =~ ^l4d2(-[0-9]+)?-manager$ ]] || continue
+        [[ -f "$INSTANCE_DIR/${service%-manager}.conf" ]] ||
+            fatal_error "[$service] 缺少对应的实例配置，已停止更新。"
+        managers+=("$service")
+    done <<< "$services"
+    if (( ${#managers[@]} == 0 || ${#managers[@]} != $(count_instances) )); then
+        fatal_error "面板服务与实例配置不一致，请检查 $COMPOSE_FILE，已停止更新。"
+    fi
+
+    # 切换加速源时可以不同步 Compose，按各服务实际解析的镜像拉取。
+    for service in "${managers[@]}"; do
+        image=$("${compose[@]}" config --images "$service") ||
+            fatal_error "无法解析 [$service] 的面板镜像，已停止更新。"
+        [[ -n "$image" && "$image" != -* && "$image" != *[[:space:]]* ]] ||
+            fatal_error "[$service] 未解析到唯一的面板镜像，已停止更新。"
+        images[$service]="$image"
+    done
+    for service in "${managers[@]}"; do
+        image=${images[$service]}
+        [[ -z "${image_ids[$image]}" ]] || continue
+        pull_image_ref "$image" "管理面板" || fatal_error "镜像拉取失败，未部署面板，已跳过镜像清理。"
+        if ! image_ids[$image]=$(docker image inspect --format '{{.Id}}' "$image") || [[ -z "${image_ids[$image]}" ]]; then
+            fatal_error "无法读取 $image 的镜像 ID，未部署面板，已跳过镜像清理。"
+        fi
+    done
+
+    print_info "正在部署 ${#managers[@]} 个面板..."
+    "${compose[@]}" up -d --no-deps --no-build --pull never "${managers[@]}" ||
+        fatal_error "面板部署失败，已跳过镜像清理。请检查上方 Docker Compose 原始错误。"
+    for service in "${managers[@]}"; do
+        if ! container=$("${compose[@]}" ps -q "$service") || [[ -z "$container" || "$container" == *[[:space:]]* ]]; then
+            fatal_error "未找到 [$service] 唯一运行中的容器，已跳过镜像清理。"
+        fi
+        image=${images[$service]}
+        verify_manager "$service" "$container" "${image_ids[$image]}"
+    done
+    print_success "所有面板已更新并就绪"
+    prune_dangling_images
 }
 
 show_image_info() {
@@ -1739,12 +1835,7 @@ menu_images() {
                             echo ""
                             print_success "所有实例已重建并启动"
                             echo ""
-                            print_info "正在清理 dangling 镜像..."
-                            if docker image prune -f > /dev/null 2>&1; then
-                                print_success "dangling 镜像清理完成"
-                            else
-                                print_warn "dangling 镜像清理失败，可手动执行: docker image prune -f"
-                            fi
+                            prune_dangling_images
                         else
                             echo ""
                             fatal_error "重建失败，请检查上方 Docker Compose 原始错误。"
@@ -1831,6 +1922,9 @@ main() {
         if [[ "$(count_instances)" -eq 0 ]]; then
             echo ""
             print_menu_item "9" "一键安装启动"     "快速部署首个服务器"
+        else
+            echo ""
+            print_menu_item "8" "一键更新所有面板" "拉取/部署/清理"
         fi
         echo ""
         print_menu_item "0" "退出"
@@ -1848,6 +1942,13 @@ main() {
                     show_instances
                 else
                     print_error "Docker 未安装"
+                fi
+                press_enter ;;
+            8)
+                if [[ "$(count_instances)" -gt 0 ]]; then
+                    update_all_managers && return 0
+                else
+                    print_error "无效选择"
                 fi
                 press_enter ;;
             9)
