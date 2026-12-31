@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -99,6 +100,91 @@ func TestListPluginSMXIDsSortedAndExcludesDisabled(t *testing.T) {
 	want := []string{"alpha.smx", "nested/beta.smx", "zeta.smx"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("listPluginSMXIDs() = %v, want %v", got, want)
+	}
+}
+
+func TestLoosePluginDeploymentSkipsSources(t *testing.T) {
+	const smx = "addons/sourcemod/plugins/demo.smx"
+	sources := []string{"addons/sourcemod/scripting/demo.sp", "addons/sourcemod/scripting/include/demo.inc", "extra.Sp", "nested/api.INC"}
+	for _, tc := range []struct {
+		name, kind string
+		deployed   []string
+	}{
+		{"SM", "sm", []string{smx, "addons/sourcemod/scripting/spcomp.exe", "cfg/sourcemod/demo.cfg"}},
+		{"MIX", "mix", []string{smx, "scripts/vscripts/demo.nut"}},
+		{"Other", "other", []string{"demo.sp.bak", "include.inc/readme.txt", "materials/demo.vmt"}},
+		{"SourcesOnly", "other", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, game := setupPluginTestPaths(t)
+			files := map[string]string{}
+			for _, p := range slices.Concat(sources, tc.deployed) {
+				files[p] = p
+			}
+			putPlugin(t, store, tc.name, files)
+			if err := EnablePlugin(tc.name); err != nil {
+				t.Fatal(err)
+			}
+			if err := InitPluginMetadata(); err != nil {
+				t.Fatal(err)
+			}
+			state := mustPluginState(t)
+			if len(state.Enabled) != 1 || state.Enabled[0].DeploymentMode != "loose" || !slices.Equal(state.Enabled[0].Files, tc.deployed) {
+				t.Fatalf("unexpected deployment: %+v", state.Enabled)
+			}
+			meta, scanned, err := scanPlugin(tc.name)
+			if err != nil || meta.Type != tc.kind || len(scanned) != len(files) {
+				t.Fatalf("scan: type=%s files=%v err=%v", meta.Type, scanned, err)
+			}
+			for _, p := range sources {
+				if _, err := os.Stat(filepath.Join(game, p)); !os.IsNotExist(err) {
+					t.Errorf("source deployed: %s (stat: %v)", p, err)
+				}
+				if string(mustReadPluginFile(t, filepath.Join(store, tc.name, "left4dead2", p))) != files[p] {
+					t.Errorf("source changed: %s", p)
+				}
+			}
+			for _, p := range tc.deployed {
+				if string(mustReadPluginFile(t, filepath.Join(game, p))) != files[p] {
+					t.Errorf("deployed content changed: %s", p)
+				}
+			}
+			if err := DisablePlugin(tc.name); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range tc.deployed {
+				if _, err := os.Stat(filepath.Join(game, p)); !os.IsNotExist(err) {
+					t.Errorf("file left after disable: %s (stat: %v)", p, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoosePluginPreservesPreviouslyDeployedSources(t *testing.T) {
+	store, game := setupPluginTestPaths(t)
+	writeTestFile(t, getConfigPath(), "enabled_plugins:\n  - name: Legacy\n    files: [demo.sp, demo.inc]\n")
+	for _, p := range []string{"demo.sp", "demo.inc"} {
+		writeTestFile(t, filepath.Join(game, p), "original")
+	}
+	putPlugin(t, store, "New", map[string]string{"demo.sp": "new", "demo.inc": "new", "demo.smx": "smx"})
+	if err := InitPluginMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnablePlugin("New"); err != nil {
+		t.Fatal(err)
+	}
+	if err := DisablePlugin("New"); err != nil {
+		t.Fatal(err)
+	}
+	enabled := mustPluginState(t).Enabled
+	if len(enabled) != 1 || enabled[0].Name != "Legacy" || !slices.Equal(enabled[0].Files, []string{"demo.sp", "demo.inc"}) {
+		t.Fatalf("legacy deployment changed: %+v", enabled)
+	}
+	for _, p := range enabled[0].Files {
+		if string(mustReadPluginFile(t, filepath.Join(game, p))) != "original" {
+			t.Errorf("legacy file changed: %s", p)
+		}
 	}
 }
 
