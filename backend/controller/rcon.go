@@ -295,7 +295,26 @@ func Rcon(c *gin.Context) {
 		FailWithError(c, http.StatusBadRequest, "命令不能为空")
 		return
 	}
-	defer LogOp(c, "执行RCON命令: "+cmd)()
+	_, plugin := c.GetPostForm("plugin_name")
+	_, file := c.GetPostForm("path")
+	_, version := c.GetPostForm("expected_revision")
+	if plugin || file || version {
+		name, p := c.PostForm("plugin_name"), c.PostForm("path")
+		access := pluginConfigAccess(c)
+		if access == logic.PluginConfigNone {
+			failPluginConfig(c, logic.ErrPluginConfigPath)
+			return
+		}
+		defer LogOp(c, "临时设置插件配置 "+strconv.Quote(name)+" "+strconv.Quote(p))()
+		release, err := access.BeginTempConfig(name, p, cmd, c.PostForm("expected_revision"))
+		if err != nil {
+			failPluginConfig(c, err)
+			return
+		}
+		defer release()
+	} else {
+		defer LogOp(c, "执行RCON命令: "+cmd)()
+	}
 
 	conn, err := getRconConnection()
 	if err != nil {

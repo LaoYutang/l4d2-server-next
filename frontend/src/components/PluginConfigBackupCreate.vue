@@ -94,7 +94,7 @@
     @cancel="emit('update:open', false)"
   >
     <p class="mb-3 text-gray-600 dark:text-gray-300">
-      备份读取服务器上已保存的配置。已修改的配置项默认选中，也可以手动选择其他项。
+      这里只备份服务器上已保存的顶层标准 CFG 键值，默认选中已修改项。要同时备份原文配置和子目录预设，请使用整服备份。
     </p>
     <a-form layout="vertical">
       <a-form-item

@@ -51,7 +51,6 @@
     type PluginExportDownloadProgress,
   } from '../services/api';
   import type { TablePaginationConfig } from 'ant-design-vue';
-  import TextFileEditorModal from '../components/TextFileEditorModal.vue';
   import PluginConfigModal from '../components/PluginConfigModal.vue';
   import PluginDetailModal from '../components/PluginDetailModal.vue';
   import { useAuthStore } from '../stores/auth';
@@ -203,7 +202,17 @@
 
   const configModalVisible = ref(false);
   const currentConfigPlugin = ref('');
-  const currentConfigPluginType = ref<Plugin['type']>('unknown');
+  const showConfigButton = computed(() => authStore.isAuthenticated && !authStore.isMapUploader);
+  const canConfigure = (plugin: Plugin) => showConfigButton.value &&
+    plugin.status === 'enabled' && plugin.has_config && (
+    authStore.isAdmin ? plugin.config_access === 'manage' :
+      plugin.config_access === 'temporary' && plugin.type !== 'nut'
+  );
+  const configPlugin = computed(() => plugins.value.find(plugin =>
+    plugin.name === currentConfigPlugin.value && canConfigure(plugin)));
+  watch(configPlugin, plugin => {
+    if (!plugin) configModalVisible.value = false;
+  });
   const detailModalVisible = ref(false);
   const currentDetailPlugin = ref('');
   const currentDetailIsStore = ref(false);
@@ -341,6 +350,15 @@
       if (request === pluginListRequest) loading.value = false;
     }
   };
+
+  // 插件配置权限由当前会话的列表给出，切换身份时不可沿用旧列表。
+  watch(() => [authStore.role, authStore.password, authStore.isAuthenticated], () => {
+    currentConfigPlugin.value = '';
+    configModalVisible.value = false;
+    plugins.value = [];
+    if (authStore.isAuthenticated && !authStore.isMapUploader) void fetchPlugins();
+    else pluginListRequest++;
+  });
 
   const uploadPlugins = async (files: File[]) => {
     const hide = message.loading(`正在上传 ${files.length} 个插件包...`, 0);
@@ -1041,23 +1059,13 @@
     selectedRowKeys.value = keys;
   };
 
-  const textConfigOpen = ref(false);
-  const listTextConfigs = () => api.listPluginTextConfigs(currentConfigPlugin.value);
-  const readTextConfig = (path: string) => api.readPluginTextConfig(currentConfigPlugin.value, path);
-  const saveTextConfig = (path: string, content: string, revision: string) => api.updatePluginTextConfig(currentConfigPlugin.value, path, content, revision);
   const typeLabel = (type: string) => ({ nut: 'NUT', sm: 'SM', mix: 'MIX', other: '其他', unknown: '待识别' }[type] || '待识别');
   const typeColor = (type: string) => ({ nut: 'purple', sm: 'blue', mix: 'orange' }[type]);
 
-  const openConfig = async (plugin: Plugin) => {
-    if (plugin.config_mode === 'text' && !authStore.isAdmin) return;
-    if (!plugin.has_config) {
-      message.info('该插件暂无可配置项');
-      return;
-    }
+  const openConfig = (plugin: Plugin) => {
+    if (!canConfigure(plugin)) return;
     currentConfigPlugin.value = plugin.name;
-    currentConfigPluginType.value = plugin.type;
-    if (plugin.config_mode === 'text') textConfigOpen.value = true;
-    else configModalVisible.value = true;
+    configModalVisible.value = true;
   };
 
   const openDetail = (pluginName: string, isStore: boolean = false) => {
@@ -1419,7 +1427,8 @@
                     </a-dropdown>
                   </div>
                   <a-tooltip
-                    :title="(record as Plugin).has_config ? '' : '暂无可配置项'"
+                    v-if="showConfigButton"
+                    :title="canConfigure(record as Plugin) ? '' : '暂无可配置项'"
                     :getPopupContainer="getBody"
                   >
                     <span class="inline-flex">
@@ -1427,7 +1436,7 @@
                         type="default"
                         size="small"
                         class="!flex !items-center !justify-center"
-                        :disabled="!(record as Plugin).has_config || ((record as Plugin).config_mode === 'text' && !authStore.isAdmin)"
+                        :disabled="!canConfigure(record as Plugin)"
                         @click="openConfig(record as Plugin)"
                       >
                         <template #icon><SettingOutlined /></template>
@@ -2006,15 +2015,11 @@
     </a-drawer>
 
     <PluginConfigModal
+      v-if="configPlugin"
       v-model:open="configModalVisible"
-      :plugin-name="currentConfigPlugin"
-      :plugin-type="currentConfigPluginType"
-    />
-
-    <TextFileEditorModal
-      v-model:open="textConfigOpen" :title="'配置插件: ' + currentConfigPlugin"
-      save-success-message="配置已保存。配置何时生效由插件决定，必要时重启游戏服务器。"
-      :list-files="listTextConfigs" :read-file="readTextConfig" :save-file="saveTextConfig"
+      :plugin-name="configPlugin.name"
+      :plugin-type="configPlugin.type"
+      :config-access="configPlugin.config_access"
     />
 
     <PluginDetailModal

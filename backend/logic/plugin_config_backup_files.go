@@ -7,12 +7,9 @@ import (
 	"math"
 	"os"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -23,7 +20,7 @@ type pluginConfigBackupTarget struct {
 	status string
 	reason string
 	files  map[string]pluginConfigFileClaim
-	shared map[string]bool
+	scope  *pluginConfigScope
 }
 
 func pluginConfigBackupTargetFor(name string) (pluginConfigBackupTarget, error) {
@@ -43,47 +40,25 @@ func pluginConfigBackupTargetFor(name string) (pluginConfigBackupTarget, error) 
 }
 
 func enabledPluginConfigBackupTarget(state *pluginState, record PluginConfig, files map[string]pluginConfigFileClaim) (pluginConfigBackupTarget, error) {
-	metadata := state.metadata(record.Name)
-	if metadata == nil {
-		// Older deployment records may precede metadata initialization.
-		scanned, _, err := scanPlugin(record.Name)
-		if errors.Is(err, os.ErrNotExist) {
-			return pluginConfigBackupTarget{status: "missing", reason: "插件库中没有此插件"}, nil
-		}
-		if err != nil {
-			return pluginConfigBackupTarget{}, err
-		}
-		metadata = &scanned
-	}
-	if metadata.Type != "sm" && metadata.Type != "mix" {
-		return pluginConfigBackupTarget{status: "incompatible", reason: "目标插件不支持 CVAR 配置"}, nil
-	}
-	source, err := openPluginRoot(record.Name)
-	if errors.Is(err, os.ErrNotExist) {
+	scope, err := pluginConfigScopeFor(state, record.Name)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrPluginConfigUnavailable) {
 		return pluginConfigBackupTarget{status: "missing", reason: "插件库中没有此插件"}, nil
 	}
 	if err != nil {
 		return pluginConfigBackupTarget{}, err
 	}
-	source.Close()
+	if scope.kind != "sm" && scope.kind != "mix" {
+		return pluginConfigBackupTarget{status: "incompatible", reason: "目标插件不支持 CVAR 配置"}, nil
+	}
 	deploymentID := record.DeploymentID
 	if deploymentID == "" {
 		// Use the same legacy ID before and after package metadata initialization.
 		deploymentID = "legacy-" + uuid.NewSHA1(uuid.NameSpaceOID, []byte(record.Name)).String()
 	}
-	target := pluginConfigBackupTarget{
+	return pluginConfigBackupTarget{
 		ref:   PluginConfigBackupTargetRef{PluginName: record.Name, DeploymentID: deploymentID},
-		files: files, shared: make(map[string]bool),
-	}
-	for _, other := range state.Enabled {
-		if other.Name == record.Name {
-			continue
-		}
-		for file := range deployedPluginConfigClaims(other) {
-			target.shared[strings.ToLower(file)] = true
-		}
-	}
-	return target, nil
+		files: files, scope: scope,
+	}, nil
 }
 
 func (target pluginConfigBackupTarget) eligibility(file string) (status, reason string) {
@@ -91,9 +66,9 @@ func (target pluginConfigBackupTarget) eligibility(file string) (status, reason 
 	switch {
 	case target.status != "":
 		return target.status, target.reason
-	case !claimed:
+	case !claimed || !target.scope.owns(sourceModConfigDir+"/"+file):
 		return "missing", "目标插件没有同名配置文件"
-	case target.shared[strings.ToLower(file)]:
+	case len(target.scope.sharedBy(sourceModConfigDir+"/"+file)) != 0:
 		return "incompatible", "此配置文件也归属于其他已启用插件"
 	default:
 		return "", ""
@@ -127,105 +102,12 @@ func (claim pluginConfigFileClaim) currentForApply(game *os.Root, configPath str
 	return known
 }
 
-type pluginConfigBackupCvar struct {
-	name        string
-	value       string
-	start, end  int
-	valid       bool
-	baseline    *string
-	min, max    *string
-	description string
-}
-
-var (
-	pluginConfigBackupLine = regexp.MustCompile("[^\r\n]+")
-	pluginConfigBackupName = regexp.MustCompile(`^[ \t]*(?:"([a-zA-Z0-9_]+)"|([a-zA-Z0-9_]+))(?:[ \t]|$)`)
-	// Keep the value's source span, allowing only one assignment on each line.
-	pluginConfigBackupValue = regexp.MustCompile(`^[ \t]*("[^"]*"|[^" \t;]+)[ \t]*(?://.*)?$`)
-)
-
-func parsePluginConfigBackupCvars(content string) map[string][]pluginConfigBackupCvar {
-	var comments []string
-	result := make(map[string][]pluginConfigBackupCvar)
-	for _, span := range pluginConfigBackupLine.FindAllStringIndex(content, -1) {
-		line := content[span[0]:span[1]]
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "//") {
-			comments = append(comments, trimmed)
-			continue
-		}
-		nameMatch := pluginConfigBackupName.FindStringSubmatchIndex(line)
-		if nameMatch == nil {
-			comments = nil
-			continue
-		}
-		start, end := nameMatch[2], nameMatch[3]
-		if start < 0 {
-			start, end = nameMatch[4], nameMatch[5]
-		}
-		name := line[start:end]
-		if isPluginConfigBackupCommand(name) {
-			comments = nil
-			continue
-		}
-		cvar := pluginConfigBackupCvar{name: name}
-		offset := nameMatch[1]
-		if found := pluginConfigBackupValue.FindStringSubmatchIndex(line[offset:]); found != nil {
-			start, end := offset+found[2], offset+found[3]
-			value := line[start:end]
-			if strings.HasPrefix(value, "\"") {
-				value = value[1 : len(value)-1]
-				cvar.valid = safePluginConfigBackupValue(value)
-			} else {
-				cvar.valid = !strings.HasPrefix(value, "//") && safePluginConfigBackupValue(value)
-			}
-			cvar.value, cvar.start, cvar.end = value, span[0]+start, span[0]+end
-		}
-		cvar.readComments(comments)
-		key := strings.ToLower(name)
-		result[key] = append(result[key], cvar)
-		comments = nil
+func backupCvarsByName(content string) map[string]pluginConfigAssignment {
+	cvars := make(map[string]pluginConfigAssignment)
+	for _, cvar := range parseStrictPluginCvars(content) {
+		cvars[strings.ToLower(cvar.name)] = cvar
 	}
-	return result
-}
-
-func isPluginConfigBackupCommand(name string) bool {
-	switch strings.ToLower(name) {
-	case "alias", "bind", "bindtoggle", "changelevel", "echo", "execifexists", "kick", "kickid", "map",
-		"quit", "say", "say_team", "sm_cvar", "sm_exec", "sm_reloadadmins", "sm_rcon", "toggle", "unbind", "unbindall", "wait":
-		return true
-	default:
-		return isConsoleCmdName(name)
-	}
-}
-
-func (cvar *pluginConfigBackupCvar) readComments(comments []string) {
-	var description []string
-	for _, comment := range comments {
-		if match := defaultRegex.FindStringSubmatch(comment); match != nil {
-			cvar.baseline = &match[1]
-		} else if match := minRegex.FindStringSubmatch(comment); match != nil {
-			cvar.min = &match[1]
-		} else if match := maxRegex.FindStringSubmatch(comment); match != nil {
-			cvar.max = &match[1]
-		} else {
-			text := strings.TrimSpace(strings.TrimPrefix(comment, "//"))
-			if text != "" && text != "-" && !strings.HasPrefix(text, "This file was auto-generated") && !strings.HasPrefix(text, "ConVars for plugin") {
-				description = append(description, text)
-			}
-		}
-	}
-	cvar.description = strings.Join(description, "\n")
-}
-
-func safePluginConfigBackupValue(value string) bool {
-	// Avoid ambiguous quoting across Source cfg readers. A quote or trailing
-	// backslash could terminate or escape the quotes used on the target line.
-	return utf8.ValidString(value) && !strings.Contains(value, "\"") &&
-		!strings.HasSuffix(value, "\\") && strings.IndexFunc(value, unicode.IsControl) < 0
+	return cvars
 }
 
 func listPluginConfigBackupCandidates(target pluginConfigBackupTarget) ([]PluginConfigBackupCandidate, error) {
@@ -248,22 +130,21 @@ func listPluginConfigBackupCandidates(target pluginConfigBackupTarget) ([]Plugin
 			continue
 		}
 		configPath := path.Join(sourceModConfigDir, file)
+		if !target.scope.available(game, configPath) {
+			continue
+		}
 		current, _, err := readPluginTextFile(game, configPath)
 		if err != nil {
 			continue
 		}
-		var bundled map[string][]pluginConfigBackupCvar
+		var bundled map[string]pluginConfigAssignment
 		if original, _, err := readPluginTextFile(source, configPath); err == nil {
-			bundled = parsePluginConfigBackupCvars(original.Content)
+			bundled = backupCvarsByName(original.Content)
 		}
-		for name, entries := range parsePluginConfigBackupCvars(current.Content) {
-			if len(entries) != 1 || !entries[0].valid {
-				continue
-			}
-			cvar := entries[0]
+		for _, cvar := range parseStrictPluginCvars(current.Content) {
 			baseline := cvar.baseline
-			if original := bundled[name]; len(original) == 1 && original[0].valid {
-				baseline = &original[0].value
+			if original, ok := bundled[strings.ToLower(cvar.name)]; ok {
+				baseline = &original.value
 			}
 			candidates = append(candidates, PluginConfigBackupCandidate{
 				PluginConfigBackupItemKey: PluginConfigBackupItemKey{FileName: file, Name: cvar.name},
@@ -279,11 +160,6 @@ func listPluginConfigBackupCandidates(target pluginConfigBackupTarget) ([]Plugin
 		return candidates[i].FileName < candidates[j].FileName
 	})
 	return candidates, nil
-}
-
-type pluginConfigBackupReplacement struct {
-	start, end int
-	value      string
 }
 
 func planPluginConfigBackupFile(game *os.Root, target pluginConfigBackupTarget, file string, indices []int, items []PluginConfigBackupPreviewItem) (*pluginConfigBackupWrite, string) {
@@ -306,32 +182,29 @@ func planPluginConfigBackupFile(game *os.Root, target pluginConfigBackupTarget, 
 		}
 		return nil, ""
 	}
-	if !target.files[file].currentForApply(game, configPath) {
+	if !target.scope.available(game, configPath) || !target.files[file].currentForApply(game, configPath) {
 		for _, index := range indices {
 			items[index].Status, items[index].Reason = "missing", "等待当前版本生成或更新配置文件"
 		}
 		return nil, config.Revision
 	}
-	cvars := parsePluginConfigBackupCvars(config.Content)
-	replacements := make([]pluginConfigBackupReplacement, 0, len(indices))
+	cvars := backupCvarsByName(config.Content)
+	updates := make(map[string]string, len(indices))
 	readyIndices := make([]int, 0, len(indices))
 	for _, index := range indices {
 		item := &items[index]
-		matches := cvars[strings.ToLower(item.Name)]
+		cvar, found := cvars[strings.ToLower(item.Name)]
 		switch {
-		case len(matches) > 1:
-			item.Status, item.Reason = "incompatible", "目标配置中有重复项"
-		case len(matches) == 0 || matches[0].name != item.Name:
+		case len(cvars) == 0:
+			item.Status, item.Reason = "incompatible", "目标文件不是标准键值 CFG"
+		case !found || cvar.name != item.Name:
 			item.Status, item.Reason = "missing", "目标文件中没有同名配置项"
-		case !matches[0].valid:
-			item.Status, item.Reason = "incompatible", "目标配置格式不支持安全替换"
 		default:
-			cvar := matches[0]
 			item.CurrentValue = &cvar.value
 			switch {
 			case cvar.value == item.Value:
 				item.Status = "same"
-			case !safePluginConfigBackupValue(item.Value):
+			case !safePluginConfigValue(item.Value):
 				item.Status, item.Reason = "incompatible", "备份值包含无法安全写入的字符"
 			case !withinPluginConfigBackupBounds(item.Value, cvar.min, cvar.max):
 				item.Status, item.Reason = "incompatible", "备份值不满足目标配置的取值范围"
@@ -343,15 +216,15 @@ func planPluginConfigBackupFile(game *os.Root, target pluginConfigBackupTarget, 
 					}
 				}
 				item.Status = "ready"
-				replacements = append(replacements, pluginConfigBackupReplacement{cvar.start, cvar.end, item.Value})
+				updates[item.Name] = item.Value
 				readyIndices = append(readyIndices, index)
 			}
 		}
 	}
-	if len(replacements) == 0 {
+	if len(updates) == 0 {
 		return nil, config.Revision
 	}
-	encoded, err := renderPluginConfigBackupFile(config, replacements)
+	encoded, err := renderPluginConfigFile(config, updates)
 	if err != nil {
 		for _, index := range readyIndices {
 			items[index].Status, items[index].Reason = "incompatible", "应用后目标配置超出可编辑大小或编码范围"
@@ -382,36 +255,4 @@ func withinPluginConfigBackupBounds(value string, min, max *string) bool {
 		}
 	}
 	return true
-}
-
-func renderPluginConfigBackupFile(config PluginTextConfig, replacements []pluginConfigBackupReplacement) ([]byte, error) {
-	sort.Slice(replacements, func(i, j int) bool { return replacements[i].start < replacements[j].start })
-	var content strings.Builder
-	if config.BOM {
-		content.WriteString("\ufeff")
-	}
-	offset := 0
-	for _, replacement := range replacements {
-		if replacement.start < offset {
-			return nil, ErrInvalidPluginConfigBackup
-		}
-		content.WriteString(config.Content[offset:replacement.start])
-		content.WriteByte('"')
-		content.WriteString(replacement.value)
-		content.WriteByte('"')
-		offset = replacement.end
-	}
-	content.WriteString(config.Content[offset:])
-	encoded := []byte(content.String())
-	if config.Encoding == "gbk" {
-		var err error
-		encoded, err = simplifiedchinese.GBK.NewEncoder().Bytes(encoded)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if len(encoded) > MaxPluginTextConfigBytes {
-		return nil, ErrPluginConfigNotEditable
-	}
-	return encoded, nil
 }

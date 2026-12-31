@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"l4d2-manager-next/consts"
 	"os"
 	"path"
-	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -22,7 +20,7 @@ import (
 const MaxPluginTextConfigBytes = 512 << 10
 
 var (
-	ErrPluginConfigUnavailable = errors.New("仅已启用的 NUT 插件可编辑文本配置")
+	ErrPluginConfigUnavailable = errors.New("仅可编辑已启用且有源文件的插件配置")
 	ErrPluginConfigPath        = errors.New("文件不属于该插件的可编辑配置")
 	ErrPluginConfigConflict    = errors.New("配置已被修改，请重新读取；当前草稿已保留")
 	ErrPluginConfigNotEditable = errors.New("配置不是可编辑文本或超过 512 KiB")
@@ -51,126 +49,6 @@ type PluginTextBackup struct {
 	Encoding string `json:"encoding" yaml:"encoding"`
 	BOM      bool   `json:"bom,omitempty" yaml:"bom,omitempty"`
 	Newline  string `json:"newline,omitempty" yaml:"newline,omitempty"`
-}
-
-func enabledNUTMetadata(state *pluginState, name string) (*PluginMetadata, error) {
-	if err := validatePluginName(name); err != nil {
-		return nil, ErrPluginConfigPath
-	}
-	m := state.metadata(name)
-	if m == nil || m.Type != "nut" {
-		return nil, ErrPluginConfigUnavailable
-	}
-	for _, p := range state.Enabled {
-		if p.Name == name {
-			return m, nil
-		}
-	}
-	return nil, ErrPluginConfigUnavailable
-}
-
-func allowsPluginTextPath(m *PluginMetadata, p string) bool {
-	if _, err := cleanPluginPath(p); err != nil {
-		return false
-	}
-	if !isTextPluginConfig(p) {
-		return false
-	}
-	key := normalizeRelPath(p)
-	for _, file := range m.ConfigFiles {
-		if normalizeRelPath(file) == key {
-			return true
-		}
-	}
-	for _, dir := range m.EMSRoots {
-		if _, err := cleanPluginPath(dir); err == nil && strings.HasPrefix(normalizeRelPath(dir), "ems/") && strings.HasPrefix(key, normalizeRelPath(dir)+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func listPluginTextConfigsLocked(state *pluginState, name string) ([]PluginTextFile, error) {
-	m, err := enabledNUTMetadata(state, name)
-	if err != nil {
-		return nil, err
-	}
-	game, err := os.OpenRoot(consts.GamePath)
-	if err != nil {
-		return nil, err
-	}
-	defer game.Close()
-	paths := map[string]string{}
-	for _, p := range m.ConfigFiles {
-		if allowsPluginTextPath(m, p) {
-			paths[normalizeRelPath(p)] = p
-		}
-	}
-	for _, dir := range m.EMSRoots {
-		if _, err := cleanPluginPath(dir); err != nil || !strings.HasPrefix(normalizeRelPath(dir), "ems/") {
-			continue
-		}
-		// Opening a known EMS root is allowed, but never follow symlinks.
-		if err := checkPluginFile(game, dir+"/.manager-owned-check", true); err != nil {
-			return nil, err
-		}
-		err := fs.WalkDir(game.FS(), dir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
-				return err
-			}
-			if d.Type()&os.ModeSymlink != 0 {
-				return fmt.Errorf("EMS 配置范围包含符号链接: %s", p)
-			}
-			if !d.IsDir() && allowsPluginTextPath(m, p) {
-				paths[normalizeRelPath(p)] = p
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	files := make([]PluginTextFile, 0, len(paths))
-	for _, p := range paths {
-		if _, err := game.Lstat(p); errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		entry := PluginTextFile{Path: p, Editable: true}
-		if err := checkPluginFile(game, p, false); err != nil {
-			entry.Editable = false
-			entry.Error = err.Error()
-		} else if info, err := game.Stat(p); err == nil {
-			entry.Size = info.Size()
-			if entry.Size > MaxPluginTextConfigBytes {
-				entry.Editable = false
-				entry.Error = ErrPluginConfigNotEditable.Error()
-			}
-		}
-		for _, other := range state.Enabled {
-			if other.Name == name {
-				continue
-			}
-			if om := state.metadata(other.Name); om != nil && allowsPluginTextPath(om, p) {
-				entry.SharedBy = append(entry.SharedBy, other.Name)
-			}
-		}
-		sort.Strings(entry.SharedBy)
-		files = append(files, entry)
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	return files, nil
-}
-
-func ListPluginTextConfigs(name string) ([]PluginTextFile, error) {
-	defer acquirePluginOperation()()
-	state, err := readPluginState()
-	if err != nil {
-		return nil, err
-	}
-	return listPluginTextConfigsLocked(state, name)
 }
 
 func readPluginTextFile(game *os.Root, p string) (PluginTextConfig, os.FileMode, error) {
@@ -230,46 +108,74 @@ func readPluginTextFile(game *os.Root, p string) (PluginTextConfig, os.FileMode,
 	return result, info.Mode().Perm(), nil
 }
 
-func ReadPluginTextConfig(name, p string) (PluginTextConfig, error) {
-	defer acquirePluginOperation()()
-	state, err := readPluginState()
-	if err != nil {
-		return PluginTextConfig{}, err
+func normalizePluginLines(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+}
+
+// Browser editors normalize CRLF and CR to LF. Reuse each existing
+// physical separator, then use the file's convention for additional lines.
+func pluginTextWithLineEndings(content string, current PluginTextConfig) string {
+	original := current.Content
+	if !strings.Contains(original, "\r") {
+		return normalizePluginLines(content)
 	}
-	m, err := enabledNUTMetadata(state, name)
-	if err != nil {
-		return PluginTextConfig{}, err
+	fallback := "\r\n"
+	if current.Newline == "cr" {
+		fallback = "\r"
 	}
-	if !allowsPluginTextPath(m, p) {
-		return PluginTextConfig{}, ErrPluginConfigPath
+	var out strings.Builder
+	for line := range strings.SplitAfterSeq(normalizePluginLines(content), "\n") {
+		if !strings.HasSuffix(line, "\n") {
+			out.WriteString(line)
+			break
+		}
+		out.WriteString(strings.TrimSuffix(line, "\n"))
+		i := strings.IndexAny(original, "\r\n")
+		if i < 0 {
+			out.WriteString(fallback)
+			continue
+		}
+		end := i + 1
+		if strings.HasPrefix(original[i:], "\r\n") {
+			end++
+		}
+		// Clearing a line between a lone CR and LF must not join them
+		// into one CRLF and silently remove the empty line.
+		if original[i] == '\n' && strings.HasSuffix(out.String(), "\r") {
+			out.WriteByte('\r')
+		}
+		out.WriteString(original[i:end])
+		original = original[end:]
 	}
-	game, err := os.OpenRoot(consts.GamePath)
-	if err != nil {
-		return PluginTextConfig{}, err
-	}
-	defer game.Close()
-	result, _, err := readPluginTextFile(game, p)
-	return result, err
+	return out.String()
 }
 
 func encodePluginText(content, encoding, newline string, bom bool) ([]byte, error) {
-	if !utf8.ValidString(content) {
+	// Preserve physical line endings from backups. Textareas send normalized LF.
+	switch newline {
+	case "crlf", "cr", "lf", "":
+	default:
+		return nil, ErrPluginConfigNotEditable
+	}
+	if !strings.Contains(content, "\r") {
+		if newline == "crlf" {
+			content = strings.ReplaceAll(content, "\n", "\r\n")
+		}
+		if newline == "cr" {
+			content = strings.ReplaceAll(content, "\n", "\r")
+		}
+	}
+	return encodePluginTextExact(content, encoding, bom)
+}
+
+func encodePluginTextExact(content, encoding string, bom bool) ([]byte, error) {
+	if !utf8.ValidString(content) || strings.HasPrefix(content, "\ufeff") {
 		return nil, ErrPluginConfigNotEditable
 	}
 	for _, r := range content {
-		if unicode.IsControl(r) && r != '\r' && r != '\n' && r != '\t' {
+		if r == utf8.RuneError || unicode.IsControl(r) && r != '\r' && r != '\n' && r != '\t' {
 			return nil, ErrPluginConfigNotEditable
 		}
-	}
-	content = strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
-	switch newline {
-	case "crlf":
-		content = strings.ReplaceAll(content, "\n", "\r\n")
-	case "cr":
-		content = strings.ReplaceAll(content, "\n", "\r")
-	case "lf", "":
-	default:
-		return nil, ErrPluginConfigNotEditable
 	}
 	var raw []byte
 	switch encoding {
@@ -285,7 +191,12 @@ func encodePluginText(content, encoding, newline string, bom bool) ([]byte, erro
 		var err error
 		raw, err = simplifiedchinese.GBK.NewEncoder().Bytes([]byte(content))
 		if err != nil {
-			return nil, fmt.Errorf("配置包含 GBK 无法表示的字符: %w", err)
+			return nil, fmt.Errorf("%w，包含 GBK 无法表示的字符", ErrPluginConfigNotEditable)
+		}
+		// Do not replace a file if the next read would decode it differently.
+		decoded, err := simplifiedchinese.GBK.NewDecoder().Bytes(raw)
+		if err != nil || string(decoded) != content || (utf8.Valid(raw) && string(raw) != content) {
+			return nil, ErrPluginConfigNotEditable
 		}
 	default:
 		return nil, ErrPluginConfigNotEditable
@@ -326,137 +237,119 @@ func atomicPluginTextWrite(game *os.Root, p string, raw []byte, mode os.FileMode
 	return game.Rename(temp, p)
 }
 
-func UpdatePluginTextConfig(name, p, content, expectedRevision string) (PluginTextConfig, error) {
+// Do not allow a draft from another file or an earlier installation to
+// overwrite a freshly deployed config, even if its initial bytes match.
+func (s *pluginConfigScope) editorRevision(c PluginTextConfig) string {
+	sum := sha256.Sum256([]byte(s.deployment + "\x00" + c.Path + "\x00" + c.Revision))
+	return fmt.Sprintf("%x", sum)
+}
+
+// Recheck the deployment, ownership, file contents and editor mode for every
+// operation. Never accept a client-provided mode or basename as authority.
+func editPluginFile(name, p, expected string, standard bool, change func(PluginTextConfig) ([]byte, error)) (PluginTextConfig, error) {
+	var empty PluginTextConfig
+	if change != nil {
+		release, err := beginPluginMutation()
+		if err != nil {
+			return empty, err
+		}
+		defer release()
+	}
 	defer acquirePluginOperation()()
 	state, err := readPluginState()
 	if err != nil {
-		return PluginTextConfig{}, err
+		return empty, err
 	}
-	m, err := enabledNUTMetadata(state, name)
+	s, err := pluginConfigScopeFor(state, name)
 	if err != nil {
-		return PluginTextConfig{}, err
-	}
-	if !allowsPluginTextPath(m, p) {
-		return PluginTextConfig{}, ErrPluginConfigPath
+		return empty, err
 	}
 	game, err := os.OpenRoot(consts.GamePath)
 	if err != nil {
-		return PluginTextConfig{}, err
+		return empty, err
 	}
 	defer game.Close()
+	if !s.canListPath(game, p) {
+		return empty, ErrPluginConfigPath
+	}
+	shared := s.sharedBy(p)
+	// Execution also reads without a change callback. Only the raw viewer
+	// may open a shared file, never the key/value or mutation paths.
+	if len(shared) > 0 && (standard || change != nil || checkPluginFile(game, p, false) != nil) {
+		return empty, ErrPluginConfigPath
+	}
 	current, mode, err := readPluginTextFile(game, p)
 	if err != nil {
-		return current, err
+		return empty, err
 	}
-	if expectedRevision == "" || current.Revision != expectedRevision {
-		return current, ErrPluginConfigConflict
+	if len(shared) > 0 {
+		current.Editable = false
+		current.SharedBy = shared
+		current.Error = sharedPluginConfigMessage
+		current.Revision = ""
+		return current, nil
 	}
-	raw, err := encodePluginText(content, current.Encoding, current.Newline, current.BOM)
+	original := current.Revision
+	current.Revision = s.editorRevision(current)
+	if change != nil && expected != current.Revision {
+		return empty, ErrPluginConfigConflict
+	}
+	if (len(s.cvars(current)) > 0) != standard {
+		return empty, ErrPluginConfigPath
+	}
+	if change == nil {
+		return current, nil
+	}
+	raw, err := change(current)
 	if err != nil {
-		return current, err
+		return empty, err
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(raw))
+	if digest == original {
+		return current, nil
+	}
+	// The panel serializes its writes, but a plugin may also update live files.
+	if disk, _, err := readPluginTextFile(game, p); err != nil || disk.Revision != original {
+		return empty, ErrPluginConfigConflict
 	}
 	if err := atomicPluginTextWrite(game, p, raw, mode); err != nil {
-		return current, err
+		return empty, err
 	}
-	result, _, err := readPluginTextFile(game, p)
-	return result, err
+	updated, _, err := readPluginTextFile(game, p)
+	if err != nil {
+		return empty, err
+	}
+	if updated.Revision != digest {
+		return empty, ErrPluginConfigConflict
+	}
+	updated.Revision = s.editorRevision(updated)
+	return updated, nil
 }
 
-func capturePluginTextConfigs(name string) ([]PluginTextBackup, error) {
-	defer acquirePluginOperation()()
-	state, err := readPluginState()
+func ReadPluginTextConfig(name, p string) (PluginTextConfig, error) {
+	return editPluginFile(name, p, "", false, nil)
+}
+
+func UpdatePluginTextConfig(name, p, content, expectedRevision string) (PluginTextConfig, error) {
+	return editPluginFile(name, p, expectedRevision, false, func(current PluginTextConfig) ([]byte, error) {
+		return encodePluginTextExact(pluginTextWithLineEndings(content, current), current.Encoding, current.BOM)
+	})
+}
+
+func SavePluginConfig(name, p, expectedRevision string, updates map[string]string) (PluginConfigFile, error) {
+	c, err := editPluginFile(name, p, expectedRevision, true, func(current PluginTextConfig) ([]byte, error) {
+		return renderPluginConfigFile(current, updates)
+	})
+	if err != nil {
+		return PluginConfigFile{}, err
+	}
+	return pluginKeyValueFile(c, strictPluginCvars(c.Content)), nil
+}
+
+func renderPluginConfigFile(config PluginTextConfig, updates map[string]string) ([]byte, error) {
+	content, err := renderStrictPluginCvars(config.Content, updates)
 	if err != nil {
 		return nil, err
 	}
-	files, err := listPluginTextConfigsLocked(state, name)
-	if err != nil {
-		return nil, err
-	}
-	game, err := os.OpenRoot(consts.GamePath)
-	if err != nil {
-		return nil, err
-	}
-	defer game.Close()
-	result := make([]PluginTextBackup, 0, len(files))
-	for _, f := range files {
-		c, _, err := readPluginTextFile(game, f.Path)
-		if err != nil {
-			return nil, fmt.Errorf("备份配置 %s: %w", f.Path, err)
-		}
-		result = append(result, PluginTextBackup{Path: c.Path, Content: c.Content, Encoding: c.Encoding, BOM: c.BOM, Newline: c.Newline})
-	}
-	return result, nil
-}
-
-func validatePluginTextBackup(m *PluginMetadata, configs []PluginTextBackup) error {
-	if m.Type != "nut" {
-		return ErrPluginConfigUnavailable
-	}
-	seen := map[string]bool{}
-	for _, c := range configs {
-		key := normalizeRelPath(c.Path)
-		if !allowsPluginTextPath(m, c.Path) || seen[key] {
-			return ErrPluginConfigPath
-		}
-		seen[key] = true
-		if _, err := encodePluginText(c.Content, c.Encoding, c.Newline, c.BOM); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func restorePluginTextConfigs(name string, configs []PluginTextBackup) (returnErr error) {
-	defer acquirePluginOperation()()
-	state, err := readPluginState()
-	if err != nil {
-		return err
-	}
-	m, err := enabledNUTMetadata(state, name)
-	if err != nil {
-		return err
-	}
-	if err := validatePluginTextBackup(m, configs); err != nil {
-		return err
-	}
-	game, err := os.OpenRoot(consts.GamePath)
-	if err != nil {
-		return err
-	}
-	defer game.Close()
-	// Validate all files before changing any config.
-	encoded := make([][]byte, len(configs))
-	for i, c := range configs {
-		if !allowsPluginTextPath(m, c.Path) {
-			return ErrPluginConfigPath
-		}
-		if err := checkPluginFile(game, c.Path, true); err != nil {
-			return err
-		}
-		encoded[i], err = encodePluginText(c.Content, c.Encoding, c.Newline, c.BOM)
-		if err != nil {
-			return err
-		}
-	}
-	tx, err := newPluginFileTransaction(game)
-	if err != nil {
-		return err
-	}
-	defer tx.finish(&returnErr)
-	for i, c := range configs {
-		if err = tx.remember(c.Path); err != nil {
-			break
-		}
-		mode := os.FileMode(0644)
-		if info, e := game.Stat(c.Path); e == nil {
-			mode = info.Mode().Perm()
-		}
-		if err = atomicPluginTextWrite(game, c.Path, encoded[i], mode); err != nil {
-			break
-		}
-	}
-	if err != nil {
-		return err
-	}
-	return nil
+	return encodePluginTextExact(content, config.Encoding, config.BOM)
 }

@@ -87,6 +87,7 @@ declare module 'vue' {
     PluginConfigBackupPreview: typeof import('./components/PluginConfigBackupPreview.vue')['default']
     PluginConfigModal: typeof import('./components/PluginConfigModal.vue')['default']
     PluginDetailModal: typeof import('./components/PluginDetailModal.vue')['default']
+    PluginTextEditor: typeof import('./components/PluginTextEditor.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     ServerPowerCard: typeof import('./components/ServerPowerCard.vue')['default']

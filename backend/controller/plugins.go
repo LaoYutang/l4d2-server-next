@@ -16,7 +16,12 @@ var (
 )
 
 func GetPlugins(c *gin.Context) {
-	plugins, err := logic.GetPlugins()
+	access := pluginConfigAccess(c)
+	if access == logic.PluginConfigNone {
+		FailWithError(c, http.StatusForbidden, "没有插件配置权限")
+		return
+	}
+	plugins, err := logic.GetPluginsForConfigAccess(access)
 	if err != nil {
 		FailWithError(c, http.StatusInternalServerError, "获取插件列表失败: %v", err)
 		return

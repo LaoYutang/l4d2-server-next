@@ -18,7 +18,7 @@ import (
 
 const (
 	pluginSchemaVersion        = 2
-	pluginTypeDetectionVersion = 2
+	pluginTypeDetectionVersion = 3
 )
 
 // Serialize complete plugin operations, without holding a state mutex across IO.
@@ -225,21 +225,6 @@ func openPluginRoot(name string) (*os.Root, error) {
 func isLooseNUTFile(p string) bool {
 	p = strings.ToLower(p)
 	return strings.HasPrefix(p, "cfg/") || strings.HasPrefix(p, "ems/") || strings.HasSuffix(p, ".cfg")
-}
-
-func isTextPluginConfig(p string) bool {
-	p = strings.ToLower(p)
-	if strings.HasSuffix(p, ".cfg") {
-		return true
-	}
-	if !strings.HasPrefix(p, "cfg/") && !strings.HasPrefix(p, "ems/") {
-		return false
-	}
-	switch path.Ext(p) {
-	case ".txt", ".ini", ".json", ".yaml", ".yml":
-		return true
-	}
-	return false
 }
 
 // These SourceMod build tools ship in Windows platform packages. They are

@@ -126,6 +126,7 @@ func GetBackupPluginsDetail(c *gin.Context) {
 	}
 	if role, _ := c.Get("role"); role != "admin" {
 		for i := range plugins {
+			plugins[i].Configs = nil
 			plugins[i].TextConfigs = nil
 		}
 	}

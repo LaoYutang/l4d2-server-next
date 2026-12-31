@@ -6,8 +6,10 @@ import (
 	"io"
 	"l4d2-manager-next/consts"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -203,34 +205,30 @@ func GetBackupPluginsDetail(name string) ([]BackupPlugin, error) {
 }
 
 func addBackupOriginalValues(store *os.Root, plugin string, cfg BackupPluginConfig) {
-	// Both names can come from imported YAML.
-	if len(cfg.Cvars) == 0 || validatePluginName(plugin) != nil ||
-		!strings.HasSuffix(cfg.Name, ".cfg") || strings.ContainsAny(cfg.Name, "/\\") {
+	if len(cfg.Cvars) == 0 {
 		return
 	}
-	// Match getStoreOriginalConfigs: a readable flat-layout file takes precedence.
+	for _, original := range backupOriginalValues(store, plugin, cfg.Name) {
+		if saved, ok := cfg.Cvars[original.Name]; ok {
+			saved.OriginalValue = &original.Value
+			cfg.Cvars[original.Name] = saved
+		}
+	}
+}
+
+// Package values are for comparisons only. Both names can come from YAML.
+// As in older backups, a readable flat-layout file takes precedence.
+func backupOriginalValues(store *os.Root, plugin, file string) []CvarConfig {
+	if validatePluginName(plugin) != nil || !validBackupConfigName(file) {
+		return nil
+	}
 	for _, dir := range []string{"", "left4dead2"} {
-		p := filepath.Join(plugin, dir, sourceModConfigDir, cfg.Name)
-		if checkPluginFile(store, p, false) != nil {
-			continue
+		p := path.Join(plugin, dir, sourceModConfigDir, file)
+		if cfg, _, err := readPluginTextFile(store, p); err == nil {
+			return strictPluginCvars(cfg.Content)
 		}
-		f, err := store.Open(p)
-		if err != nil {
-			continue
-		}
-		cvars, err := parseSourceModConfig(f)
-		f.Close()
-		if err != nil {
-			continue
-		}
-		for _, original := range cvars {
-			if saved, ok := cfg.Cvars[original.Name]; ok {
-				saved.OriginalValue = &original.Value
-				cfg.Cvars[original.Name] = saved
-			}
-		}
-		return
 	}
+	return nil
 }
 
 func GetBackupAdminsDetail(name string) ([]BackupAdmin, error) {
@@ -268,70 +266,9 @@ func CreateBackup(name string) error {
 		}
 	}
 
-	// Get currently enabled plugins
-	allPlugins, err := GetPlugins()
+	backupPlugins, err := captureBackupPlugins()
 	if err != nil {
-		return fmt.Errorf("获取插件列表失败: %v", err)
-	}
-
-	var backupPlugins []BackupPlugin
-	for _, p := range allPlugins {
-		if p.Status != "enabled" {
-			continue
-		}
-		if p.Type == "nut" {
-			configs, err := capturePluginTextConfigs(p.Name)
-			if err != nil {
-				return fmt.Errorf("备份 NUT 配置 %s: %w", p.Name, err)
-			}
-			backupPlugins = append(backupPlugins, BackupPlugin{Name: p.Name, TextConfigs: configs})
-			continue
-		}
-
-		cfgFiles, err := GetPluginConfigs(p.Name)
-		if err != nil {
-			fmt.Printf("Warning: failed to get configs for plugin %s: %v\n", p.Name, err)
-		}
-
-		// Load original config values from the plugin store for comparison
-		origValues := getStoreOriginalConfigs(p.Name)
-
-		var backupCfgs []BackupPluginConfig
-		for _, cfgFile := range cfgFiles {
-			cvars := make(map[string]BackupCvar)
-			for _, cvar := range cfgFile.Cvars {
-				// Only record cvars that differ from the original/default
-				origVal, hasOrig := origValues[cfgFile.FileName][cvar.Name]
-				if hasOrig {
-					// Compare against the store's original value
-					if cvar.Value == origVal {
-						continue
-					}
-				} else if cvar.Default != "" && cvar.Value == cvar.Default {
-					// No store original, compare against Default from comments
-					continue
-				}
-
-				cvars[cvar.Name] = BackupCvar{
-					Value:       cvar.Value,
-					Default:     cvar.Default,
-					Min:         cvar.Min,
-					Max:         cvar.Max,
-					Description: cvar.Description,
-				}
-			}
-			if len(cvars) > 0 {
-				backupCfgs = append(backupCfgs, BackupPluginConfig{
-					Name:  cfgFile.FileName,
-					Cvars: cvars,
-				})
-			}
-		}
-
-		backupPlugins = append(backupPlugins, BackupPlugin{
-			Name:    p.Name,
-			Configs: backupCfgs,
-		})
+		return err
 	}
 
 	admins, err := captureAdmins()
@@ -381,6 +318,10 @@ func RestoreBackup(name string) (*RestoreResult, error) {
 		return nil, fmt.Errorf("未找到备份: %s", name)
 	}
 
+	if target.Plugins == nil {
+		return nil, fmt.Errorf("备份缺少插件清单，已保留当前插件状态")
+	}
+
 	// Determine platform plugin
 	platformKey := runtime.GOOS
 	var platformPlugin string
@@ -391,100 +332,9 @@ func RestoreBackup(name string) (*RestoreResult, error) {
 		}
 	}
 
-	// Check which plugins are missing and filter them out
-	storePath := getStorePath()
-	var skipped []string
-	var validPlugins []BackupPlugin
-	for _, p := range target.Plugins {
-		if err := validatePluginName(p.Name); err != nil {
-			return nil, err
-		}
-		if _, err := os.Stat(filepath.Join(storePath, p.Name)); os.IsNotExist(err) {
-			skipped = append(skipped, p.Name)
-		} else {
-			if len(p.TextConfigs) > 0 {
-				m, _, err := scanPlugin(p.Name)
-				if err != nil {
-					return nil, err
-				}
-				if err := validatePluginTextBackup(&m, p.TextConfigs); err != nil {
-					return nil, fmt.Errorf("备份中的 NUT 配置无效 %s: %w", p.Name, err)
-				}
-			}
-			validPlugins = append(validPlugins, p)
-		}
-	}
-
-	// Disable all currently enabled plugins
-	allPlugins, err := GetPlugins()
+	skipped, err := restoreBackupPlugins(target.Plugins, platformPlugin)
 	if err != nil {
-		return nil, fmt.Errorf("获取插件列表失败: %v", err)
-	}
-
-	var toDisable []string
-	for _, p := range allPlugins {
-		if p.Status == "enabled" {
-			toDisable = append(toDisable, p.Name)
-		}
-	}
-
-	if len(toDisable) > 0 {
-		if err := DisablePlugins(toDisable); err != nil {
-			return nil, fmt.Errorf("禁用当前插件失败: %v", err)
-		}
-	}
-
-	// Enable platform plugin first if it's in the backup
-	if platformPlugin != "" {
-		for _, p := range validPlugins {
-			if p.Name == platformPlugin {
-				if err := EnablePlugin(platformPlugin); err != nil {
-					return nil, fmt.Errorf("启用平台插件 %s 失败: %v", platformPlugin, err)
-				}
-				break
-			}
-		}
-	}
-
-	// Enable all plugins from backup
-	for _, p := range validPlugins {
-		if p.Name == platformPlugin {
-			continue // Already enabled
-		}
-		if err := EnablePlugin(p.Name); err != nil {
-			return nil, fmt.Errorf("启用插件 %s 失败: %v", p.Name, err)
-		}
-	}
-
-	// Apply configs
-	for _, p := range validPlugins {
-		if len(p.TextConfigs) > 0 {
-			if err := restorePluginTextConfigs(p.Name, p.TextConfigs); err != nil {
-				return nil, fmt.Errorf("恢复 NUT 配置 %s: %w", p.Name, err)
-			}
-		}
-		for _, cfg := range p.Configs {
-			cfgPath := filepath.Join(consts.GamePath, "cfg", "sourcemod", cfg.Name)
-			if err := os.MkdirAll(filepath.Join(consts.GamePath, "cfg", "sourcemod"), 0755); err != nil {
-				fmt.Printf("Warning: failed to create cfg directory: %v\n", err)
-				continue
-			}
-			// Convert BackupCvar map to CvarConfig slice for full metadata write
-			var cvars []CvarConfig
-			for name, bc := range cfg.Cvars {
-				cvars = append(cvars, CvarConfig{
-					Name:        name,
-					Value:       bc.Value,
-					Default:     bc.Default,
-					Min:         bc.Min,
-					Max:         bc.Max,
-					Description: bc.Description,
-				})
-			}
-			if err := RestoreSourceModConfig(cfgPath, cvars); err != nil {
-				fmt.Printf("Warning: failed to apply config %s: %v\n", cfg.Name, err)
-			}
-		}
+		return nil, err
 	}
 
 	// Restore admin list
@@ -568,39 +418,54 @@ func DeleteBackup(name string) error {
 	return saveBackupConfig(config)
 }
 
-// getStoreOriginalConfigs reads original cfg values from the plugin store directory.
-// Returns map[cfgFileName]map[cvarName]value
-func getStoreOriginalConfigs(pluginName string) map[string]map[string]string {
-	storePath := getStorePath()
-	result := make(map[string]map[string]string)
-
-	cfgDirs := []string{
-		filepath.Join(storePath, pluginName, "left4dead2", "cfg", "sourcemod"),
-		filepath.Join(storePath, pluginName, "cfg", "sourcemod"),
+// Capture all files against the same deployment records. Only top-level
+// standard CFGs use the historical difference format. Preset folders and
+// other text files retain their complete paths and original contents.
+func captureBackupPlugins() ([]BackupPlugin, error) {
+	defer acquirePluginOperation()()
+	state, err := readPluginState()
+	if err != nil || len(state.Enabled) == 0 {
+		return nil, err
 	}
-
-	for _, cfgDir := range cfgDirs {
-		entries, err := os.ReadDir(cfgDir)
+	store, err := os.OpenRoot(getStorePath())
+	if err != nil {
+		return nil, err
+	}
+	defer store.Close()
+	slices.SortFunc(state.Enabled, func(a, b PluginConfig) int { return strings.Compare(a.Name, b.Name) })
+	var plugins []BackupPlugin
+	for _, record := range state.Enabled {
+		files, err := discoverPluginConfigs(state, record.Name, true)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("备份插件配置 %s: %w", record.Name, err)
 		}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".cfg") {
-				continue
+		plugin := BackupPlugin{Name: record.Name, TextConfigs: files.backup}
+		for _, file := range files.standard {
+			originals := make(map[string]string)
+			for _, original := range backupOriginalValues(store, record.Name, file.FileName) {
+				originals[original.Name] = original.Value
 			}
-			cvars, err := ParseSourceModConfig(filepath.Join(cfgDir, entry.Name()))
-			if err != nil {
-				continue
+			cvars := make(map[string]BackupCvar)
+			for _, cvar := range file.Cvars {
+				baseline, found := originals[cvar.Name]
+				if !found && cvar.Default != "" {
+					baseline, found = cvar.Default, true
+				}
+				if found && cvar.Value == baseline {
+					continue
+				}
+				cvars[cvar.Name] = BackupCvar{
+					Value: cvar.Value, Default: cvar.Default, Min: cvar.Min, Max: cvar.Max,
+					Description: cvar.Description,
+				}
 			}
-			values := make(map[string]string, len(cvars))
-			for _, c := range cvars {
-				values[c.Name] = c.Value
+			if len(cvars) != 0 {
+				plugin.Configs = append(plugin.Configs, BackupPluginConfig{Name: file.FileName, Cvars: cvars})
 			}
-			result[entry.Name()] = values
 		}
+		plugins = append(plugins, plugin)
 	}
-
-	return result
+	return plugins, nil
 }
 
 // captureAdmins records an explicit empty list when the admin file is absent.
@@ -851,6 +716,9 @@ func ImportBackup(data []byte) (int, error) {
 			if entry.Name == "" {
 				continue
 			}
+			if entry.Plugins == nil {
+				return 0, fmt.Errorf("备份 %s 缺少 plugins 清单", entry.Name)
+			}
 			origName := entry.Name
 			for i := 1; existNames[entry.Name]; i++ {
 				entry.Name = fmt.Sprintf("%s(%d)", origName, i)
@@ -876,6 +744,9 @@ func ImportBackup(data []byte) (int, error) {
 		return 0, fmt.Errorf("备份文件格式无效：缺少名称字段")
 	}
 
+	if single.Plugins == nil {
+		return 0, fmt.Errorf("备份缺少 plugins 清单")
+	}
 	origName := single.Name
 	for i := 1; existNames[single.Name]; i++ {
 		single.Name = fmt.Sprintf("%s(%d)", origName, i)

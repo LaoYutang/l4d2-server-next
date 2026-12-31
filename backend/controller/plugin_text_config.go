@@ -10,10 +10,10 @@ import (
 )
 
 type pluginTextConfigRequest struct {
-	Name             string `json:"name" binding:"required"`
-	Path             string `json:"path"`
-	Content          string `json:"content"`
-	ExpectedRevision string `json:"expected_revision"`
+	Name             string  `json:"name" binding:"required"`
+	Path             string  `json:"path"`
+	Content          *string `json:"content"`
+	ExpectedRevision string  `json:"expected_revision"`
 }
 
 func bindPluginTextRequest(c *gin.Context) (pluginTextConfigRequest, bool) {
@@ -30,16 +30,16 @@ func bindPluginTextRequest(c *gin.Context) (pluginTextConfigRequest, bool) {
 	return req, true
 }
 
-func failPluginTextConfig(c *gin.Context, err error) {
+func failPluginConfig(c *gin.Context, err error) {
 	status := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, logic.ErrPluginConfigConflict):
+	case errors.Is(err, logic.ErrPluginConfigConflict), errors.Is(err, logic.ErrPluginOperationBusy):
 		status = http.StatusConflict
 	case errors.Is(err, logic.ErrPluginConfigPath):
 		status = http.StatusForbidden
-	case errors.Is(err, logic.ErrPluginConfigUnavailable), errors.Is(err, logic.ErrPluginConfigNotEditable):
+	case errors.Is(err, logic.ErrPluginConfigUnavailable), errors.Is(err, logic.ErrPluginConfigNotEditable), errors.Is(err, logic.ErrInvalidPluginCvar), errors.Is(err, logic.ErrInvalidPluginConfigExec):
 		status = http.StatusBadRequest
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, logic.ErrPluginConfigExecUnavailable):
 		status = http.StatusNotFound
 	}
 	FailWithError(c, status, "%v", err)
@@ -50,9 +50,9 @@ func ListPluginTextConfigs(c *gin.Context) {
 	if !ok {
 		return
 	}
-	files, err := logic.ListPluginTextConfigs(req.Name)
+	_, files, err := logic.ListPluginConfigFiles(req.Name, req.Path)
 	if err != nil {
-		failPluginTextConfig(c, err)
+		failPluginConfig(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, files)
@@ -65,7 +65,7 @@ func ReadPluginTextConfig(c *gin.Context) {
 	}
 	file, err := logic.ReadPluginTextConfig(req.Name, req.Path)
 	if err != nil {
-		failPluginTextConfig(c, err)
+		failPluginConfig(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, file)
@@ -76,10 +76,14 @@ func UpdatePluginTextConfig(c *gin.Context) {
 	if !ok {
 		return
 	}
-	defer LogOp(c, "编辑 NUT 配置: "+req.Name+" / "+req.Path)()
-	file, err := logic.UpdatePluginTextConfig(req.Name, req.Path, req.Content, req.ExpectedRevision)
+	if req.Content == nil || req.ExpectedRevision == "" || req.Path == "" {
+		FailWithError(c, http.StatusBadRequest, "缺少配置路径、正文或版本")
+		return
+	}
+	defer LogOp(c, "编辑插件原文配置: "+req.Name+" / "+req.Path)()
+	file, err := logic.UpdatePluginTextConfig(req.Name, req.Path, *req.Content, req.ExpectedRevision)
 	if err != nil {
-		failPluginTextConfig(c, err)
+		failPluginConfig(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, file)
