@@ -24,15 +24,16 @@ const (
 )
 
 type Plugin struct {
-	Name        string `json:"name"`
-	Status      string `json:"status"` // "enabled" or "disabled"
-	Description string `json:"description"`
-	Source      string `json:"source"` // "panel", "store", or "upload"
-	HasSMX      bool   `json:"has_smx"`
-	HasConfig   bool   `json:"has_config"`
-	Type        string `json:"type"`
-	ConfigMode  string `json:"config_mode"`
-	TypeError   string `json:"type_error,omitempty"`
+	Name         string             `json:"name"`
+	Status       string             `json:"status"` // "enabled" or "disabled"
+	Description  string             `json:"description"`
+	Source       string             `json:"source"` // "panel", "store", or "upload"
+	HasSMX       bool               `json:"has_smx"`
+	HasConfig    bool               `json:"has_config"`
+	Type         string             `json:"type"`
+	ConfigMode   string             `json:"config_mode"`
+	ConfigAccess PluginConfigAccess `json:"config_access"`
+	TypeError    string             `json:"type_error,omitempty"`
 }
 
 type PluginConfig struct {
@@ -71,6 +72,13 @@ func getConfigPath() string {
 }
 
 func GetPlugins() ([]Plugin, error) {
+	return GetPluginsForConfigAccess(PluginConfigManage)
+}
+
+func GetPluginsForConfigAccess(access PluginConfigAccess) ([]Plugin, error) {
+	if access != PluginConfigManage && access != PluginConfigTemporary {
+		return nil, ErrPluginConfigPath
+	}
 	defer acquirePluginOperation()()
 	state, failures, err := initPluginMetadataLocked()
 	if err != nil {
@@ -91,7 +99,7 @@ func GetPlugins() ([]Plugin, error) {
 	}
 	result := make([]Plugin, 0, len(names))
 	for name := range names {
-		p := Plugin{Name: name, Status: "disabled", Source: "panel", Type: "unknown", ConfigMode: "none"}
+		p := Plugin{Name: name, Status: "disabled", Source: "panel", Type: "unknown", ConfigMode: "none", ConfigAccess: PluginConfigNone}
 		if enabled[name] {
 			p.Status = "enabled"
 		}
@@ -109,19 +117,21 @@ func GetPlugins() ([]Plugin, error) {
 			root.Close()
 		}
 		p.HasSMX = pluginHasSMX(name)
-		if p.Type == "nut" {
-			if enabled[name] {
-				if files, err := listPluginTextConfigsLocked(state, name); err == nil {
-					p.HasConfig = len(files) > 0
+		if enabled[name] && p.TypeError == "" {
+			if access == PluginConfigTemporary {
+				if p.Type != "nut" {
+					configs, _ := temporaryPluginConfigs(state, name, "", true)
+					p.HasConfig = len(configs) > 0
 				}
+			} else {
+				p.HasConfig = pluginHasConfig(state, name)
 			}
 			if p.HasConfig {
-				p.ConfigMode = "text"
-			}
-		} else {
-			p.HasConfig = pluginHasConfig(name)
-			if p.HasConfig {
+				p.ConfigAccess = access
 				p.ConfigMode = "sm"
+				if p.Type == "nut" {
+					p.ConfigMode = "text"
+				}
 			}
 		}
 		result = append(result, p)

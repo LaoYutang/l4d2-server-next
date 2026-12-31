@@ -31,6 +31,23 @@ func installConfigBackupTestPlugin(t *testing.T, store, name, smx string, config
 	}
 }
 
+func saveBackupTestConfig(t *testing.T, name, file string, updates map[string]string) {
+	t.Helper()
+	files, err := GetPluginConfigs(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range files {
+		if cfg.FileName == file {
+			if _, err := SavePluginConfig(name, cfg.Path, cfg.Revision, updates); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing standard CFG %q", file)
+}
+
 func onlyPluginConfigBackupTarget(t *testing.T, id string) PluginConfigBackupTargetRef {
 	t.Helper()
 	targets, err := ListPluginConfigBackupTargets(id)
@@ -63,9 +80,7 @@ func TestPluginConfigBackupSupportsMIXWithoutTouchingNUTFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := SavePluginConfig(cfg, map[string]string{"mixed_option": "2"}); err != nil {
-		t.Fatal(err)
-	}
+	saveBackupTestConfig(t, name, cfg, map[string]string{"mixed_option": "2"})
 	ref := onlyPluginConfigBackupTarget(t, backup.ID)
 	preview, err := PreviewPluginConfigBackup(backup.ID, ref)
 	if err != nil {
@@ -109,7 +124,12 @@ func TestPluginConfigBackupAppliesSelectedValuesToReplacement(t *testing.T) {
 	installConfigBackupTestPlugin(t, store, name, "source", map[string]string{file: initial})
 	installConfigBackupTestPlugin(t, store, "Another plugin", "another", map[string]string{"another.cfg": "unrelated \"1\"\n"})
 	gameConfig := filepath.Join(game, sourceModConfigDir, file)
-	writeTestFile(t, gameConfig, "// Default: \"9\"\r\npace \"5; set\"\r\nremoved 7\r\nbounded 5\r\nsame 2\r\nambiguous 3\r\n// Default: \"\"\r\nempty \"filled\"\r\nunknown \"manual\"\r\nsm_cvar \"query\"\r\necho \"command\"\r\n")
+	const saved = "// Default: \"9\"\r\npace \"5; set\"\r\nremoved 7\r\nbounded 5\r\nsame 2\r\nambiguous 3\r\n// Default: \"\"\r\nempty \"filled\"\r\nunknown \"manual\"\r\n"
+	writeTestFile(t, gameConfig, saved+"sm_cvar \"query\"\r\necho \"command\"\r\n")
+	if candidates, err := ListPluginConfigBackupCandidates(name); err != nil || len(candidates) != 0 {
+		t.Fatalf("mixed command file must be excluded entirely: %+v, %v", candidates, err)
+	}
+	writeTestFile(t, gameConfig, saved)
 
 	candidates, err := ListPluginConfigBackupCandidates(name)
 	if err != nil {
@@ -127,11 +147,6 @@ func TestPluginConfigBackupAppliesSelectedValuesToReplacement(t *testing.T) {
 	}
 	if unknown := byName["unknown"]; unknown.Name == "" || unknown.Changed || unknown.BaselineValue != nil {
 		t.Fatalf("unknown baseline was not distinguished: %+v", unknown)
-	}
-	for _, command := range []string{"sm_cvar", "echo"} {
-		if _, ok := byName[command]; ok {
-			t.Fatalf("command %s was listed as a CVAR", command)
-		}
 	}
 	keys := []PluginConfigBackupItemKey{{file, "pace"}, {file, "removed"}, {file, "bounded"}, {file, "same"}, {file, "ambiguous"}}
 	backup, err := CreatePluginConfigBackup(name, "  更新前  ", keys)
@@ -153,8 +168,12 @@ func TestPluginConfigBackupAppliesSelectedValuesToReplacement(t *testing.T) {
 		t.Fatalf("targets before replacement: %+v, %v", targets, err)
 	}
 	const revised = "\ufeff// New settings\r\n\t\"pace\"\t\"8\" // keep\r\n// Maximum: \"4\"\n" +
-		"bounded 1\r\nsame 2\r\nambiguous 0\r\nAMBIGUOUS \"1\"; unrelated 3\r\nnew_key 12\r\n"
-	installConfigBackupTestPlugin(t, store, replacement, "source-v2", map[string]string{file: revised})
+		"bounded 1\r\nsame 2\r\n// Maximum: \"2\"\r\nambiguous 0\r\nnew_key 12\r\n"
+	installConfigBackupTestPlugin(t, store, replacement, "source-v2", map[string]string{file: revised + "AMBIGUOUS \"1\"; unrelated 3\r\n"})
+	if targets, err := ListPluginConfigBackupTargets(backup.ID); err != nil || len(targets) != 0 {
+		t.Fatalf("nonstandard replacement must be excluded entirely: %+v, %v", targets, err)
+	}
+	writeTestFile(t, gameConfig, revised)
 	ref := onlyPluginConfigBackupTarget(t, backup.ID)
 	if _, err := PreviewPluginConfigBackup(backup.ID, previous); !errors.Is(err, ErrPluginConfigBackupConflict) {
 		t.Fatalf("prior replacement selection returned %v", err)
@@ -176,7 +195,7 @@ func TestPluginConfigBackupAppliesSelectedValuesToReplacement(t *testing.T) {
 		t.Fatalf("applied %d items: %v", applied, err)
 	}
 	const want = "\ufeff// New settings\r\n\t\"pace\"\t\"5; set\" // keep\r\n// Maximum: \"4\"\n" +
-		"bounded 1\r\nsame 2\r\nambiguous 0\r\nAMBIGUOUS \"1\"; unrelated 3\r\nnew_key 12\r\n"
+		"bounded 1\r\nsame 2\r\n// Maximum: \"2\"\r\nambiguous 0\r\nnew_key 12\r\n"
 	if got := string(mustReadPluginFile(t, gameConfig)); got != want {
 		t.Fatalf("target file got %q, want %q", got, want)
 	}
@@ -280,7 +299,7 @@ func TestPluginConfigBackupPreservesGBKAndRejectsUnrepresentableValues(t *testin
 		t.Fatalf("applied %d items: %v", applied, err)
 	}
 	got, err := simplifiedchinese.GBK.NewDecoder().Bytes(mustReadPluginFile(t, gameConfig))
-	if want := "// 注释\r\nfirst \"旧值\"\r\nsecond \"默认\"\n"; err != nil || string(got) != want {
+	if want := "// 注释\r\nfirst 旧值\r\nsecond \"默认\"\n"; err != nil || string(got) != want {
 		t.Fatalf("GBK content got %q, want %q: %v", got, want, err)
 	}
 }
@@ -289,16 +308,12 @@ func TestPluginConfigBackupBindsPreviewToSelectedDeployment(t *testing.T) {
 	store, game := setupPluginConfigBackupTestPaths(t)
 	const name, file, initial = "Explicit target", "explicit.cfg", "explicit_option \"1\"\n"
 	installConfigBackupTestPlugin(t, store, name, "explicit", map[string]string{file: initial})
-	if err := SavePluginConfig(file, map[string]string{"explicit_option": "5"}); err != nil {
-		t.Fatal(err)
-	}
+	saveBackupTestConfig(t, name, file, map[string]string{"explicit_option": "5"})
 	backup, err := CreatePluginConfigBackup(name, "", []PluginConfigBackupItemKey{{file, "explicit_option"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := SavePluginConfig(file, map[string]string{"explicit_option": "1"}); err != nil {
-		t.Fatal(err)
-	}
+	saveBackupTestConfig(t, name, file, map[string]string{"explicit_option": "1"})
 	oldTarget := onlyPluginConfigBackupTarget(t, backup.ID)
 	first, err := PreviewPluginConfigBackup(backup.ID, oldTarget)
 	if err != nil || first.Target != oldTarget || first.Items[0].Status != "ready" {
@@ -349,12 +364,8 @@ func TestPluginConfigBackupPreviewTokenCannotBeUsedForAnotherEligibleTarget(t *t
 	const name, fileA, fileB = "Original", "a.cfg", "b.cfg"
 	const defaultsA, defaultsB = "a_option \"1\"\n", "b_option \"1\"\n"
 	installConfigBackupTestPlugin(t, store, name, "original", map[string]string{fileA: defaultsA, fileB: defaultsB})
-	if err := SavePluginConfig(fileA, map[string]string{"a_option": "4"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := SavePluginConfig(fileB, map[string]string{"b_option": "5"}); err != nil {
-		t.Fatal(err)
-	}
+	saveBackupTestConfig(t, name, fileA, map[string]string{"a_option": "4"})
+	saveBackupTestConfig(t, name, fileB, map[string]string{"b_option": "5"})
 	backup, err := CreatePluginConfigBackup(name, "", []PluginConfigBackupItemKey{{fileA, "a_option"}, {fileB, "b_option"}})
 	if err != nil {
 		t.Fatal(err)

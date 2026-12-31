@@ -52,6 +52,14 @@ func TestGetPluginsHasConfigUsesSameCandidatesAsPluginConfigs(t *testing.T) {
 	writeTestFile(t, filepath.Join(storePath, "NoCandidate", "left4dead2", "cfg", "server.cfg"), "cfg")
 	writeTestFile(t, filepath.Join(storePath, "MissingServerCfg", "left4dead2", "cfg", "sourcemod", "missing.cfg"), "missing_enabled \"1\"\n")
 	writeTestFile(t, filepath.Join(storePath, "NoCvars", "left4dead2", "cfg", "sourcemod", "empty.cfg"), "empty_enabled \"1\"\n")
+	for _, name := range []string{"PackageCfg", "SameNameSMX", "PrefixSwapSMX", "NoCandidate", "MissingServerCfg", "NoCvars"} {
+		if err := EnablePlugin(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(filepath.Join(gamePath, "cfg/sourcemod/missing.cfg")); err != nil {
+		t.Fatal(err)
+	}
 	writeTestFile(t, filepath.Join(gamePath, "cfg", "sourcemod", "empty.cfg"), "// no cvars\n")
 
 	plugins, err := GetPlugins()
@@ -70,7 +78,7 @@ func TestGetPluginsHasConfigUsesSameCandidatesAsPluginConfigs(t *testing.T) {
 		"PrefixSwapSMX":    true,
 		"NoCandidate":      false,
 		"MissingServerCfg": false,
-		"NoCvars":          false,
+		"NoCvars":          true, // comment-only files use the text editor
 	}
 	for name, expected := range want {
 		plugin, ok := byName[name]

@@ -255,8 +255,24 @@ export interface Plugin {
   type: 'nut' | 'sm' | 'mix' | 'other' | 'unknown';
   type_error?: string;
   config_mode: 'sm' | 'text' | 'none';
+  config_access: 'manage' | 'temporary' | 'none';
   has_smx: boolean;
   has_config: boolean;
+}
+
+export interface PluginConfigFile {
+  file_name: string;
+  path: string;
+  revision: string;
+  executable: boolean;
+  cvars: {
+    name: string;
+    value: string;
+    default: string;
+    min: string;
+    max: string;
+    description: string;
+  }[];
 }
 
 export interface PluginConfigBackupItem {
@@ -1177,27 +1193,30 @@ class ApiService {
     if (!response.ok) throw new Error(await response.text());
   }
 
-  async getPluginConfigs(pluginName: string) {
-    const response = await this.post('/plugins/config', { name: pluginName });
+  async getPluginConfigs(name: string, path?: string): Promise<PluginConfigFile[]> {
+    const response = await this.post('/plugins/config', path ? { name, path } : { name });
     if (!response.ok) throw new Error(await response.text());
     return response.json();
   }
 
-  async updatePluginConfig(configName: string, updates: Record<string, string>) {
+  async updatePluginConfig(name: string, path: string, updates: Record<string, string>, revision: string): Promise<PluginConfigFile> {
     const response = await this.postJson('/plugins/config/update', {
-      config_name: configName,
+      name,
+      path,
       updates,
+      expected_revision: revision,
     });
-    if (!response.ok) throw new Error(await response.text());
+    if (!response.ok) throw new ApiRequestError(response.status, '', await this.readErrorMessage(response));
     return response.json();
   }
 
-  async execPluginConfig(pluginName: string, configName: string): Promise<{ output: string }> {
+  async execPluginConfig(pluginName: string, configName: string, revision: string): Promise<{ output: string }> {
     const response = await this.postJson('/plugins/config/exec', {
       plugin_name: pluginName,
       config_name: configName,
+      expected_revision: revision,
     });
-    if (!response.ok) throw new Error(await this.readErrorMessage(response));
+    if (!response.ok) throw new ApiRequestError(response.status, '', await this.readErrorMessage(response));
     return response.json();
   }
 
@@ -1257,8 +1276,8 @@ class ApiService {
     }
   }
 
-  async listPluginTextConfigs(name: string): Promise<TextConfigFile[]> {
-    const response = await this.postJson('/plugins/text-config/list', { name });
+  async listPluginTextConfigs(name: string, path?: string): Promise<TextConfigFile[]> {
+    const response = await this.postJson('/plugins/text-config/list', path ? { name, path } : { name });
     if (!response.ok) throw new ApiRequestError(response.status, '', await response.text());
     return response.json();
   }
@@ -2002,8 +2021,9 @@ class ApiService {
     return response.text();
   }
 
-  async sendRconCommand(cmd: string) {
-    const response = await this.post('/rcon', { cmd });
+  async sendRconCommand(cmd: string, config?: { plugin_name: string; path: string; expected_revision: string }) {
+    const response = await this.post('/rcon', { cmd, ...config });
+    if (!response.ok && config) throw new ApiRequestError(response.status, '', await this.readErrorMessage(response));
     if (!response.ok) throw new Error(await response.text());
     return response.text();
   }

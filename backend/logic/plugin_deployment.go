@@ -53,6 +53,16 @@ type pluginFileTransaction struct {
 	root    *os.Root
 	dir     string
 	changes []pluginFileChange
+	// Only populated when reconciling several deployments during restore.
+	sharedConfigs map[string]bool
+}
+
+func (t *pluginFileTransaction) sharedConfig(p string) bool {
+	if t.sharedConfigs == nil {
+		return false
+	}
+	key := normalizeRelPath(p)
+	return t.sharedConfigs[key] || (t.sharedConfigs[emsDirectory(key)] && isTextPluginConfig(p))
 }
 
 func newPluginFileTransaction(root *os.Root) (*pluginFileTransaction, error) {
@@ -115,6 +125,20 @@ func copyRootFile(src *os.Root, from string, dst *os.Root, to string) error {
 }
 
 func (t *pluginFileTransaction) install(src *os.Root, from, to string) error {
+	if t.sharedConfig(to) {
+		if existing, err := hashPluginFile(t.root, to); err == nil {
+			incoming, err := hashPluginFile(src, from)
+			if err != nil {
+				return err
+			}
+			if existing != incoming {
+				return fmt.Errorf("共享配置内容冲突，拒绝覆盖: %s", to)
+			}
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	if err := t.remember(to); err != nil {
 		return err
 	}
@@ -151,12 +175,37 @@ func (t *pluginFileTransaction) finish(returnErr *error) {
 	_ = t.root.RemoveAll(t.dir)
 }
 
-func deployPlugin(name string) (returnErr error) {
+// Reuse the same transaction for the complete deployment change during a
+// server restore. Commit the deployment record only after every file succeeds.
+func withPluginFileTransaction(apply func(*pluginState, *pluginFileTransaction) error) (returnErr error) {
 	defer acquirePluginOperation()()
 	state, err := readPluginState()
 	if err != nil {
 		return err
 	}
+	game, err := os.OpenRoot(consts.GamePath)
+	if err != nil {
+		return err
+	}
+	defer game.Close()
+	tx, err := newPluginFileTransaction(game)
+	if err != nil {
+		return err
+	}
+	defer tx.finish(&returnErr)
+	return apply(state, tx)
+}
+
+func deployPlugin(name string) error {
+	return withPluginFileTransaction(func(state *pluginState, tx *pluginFileTransaction) error {
+		if err := deployPluginFiles(state, tx, name); err != nil {
+			return err
+		}
+		return state.save()
+	})
+}
+
+func deployPluginFiles(state *pluginState, tx *pluginFileTransaction, name string) error {
 	for _, p := range state.Enabled {
 		if p.Name == name {
 			return fmt.Errorf("plugin %s is already enabled", name)
@@ -177,19 +226,10 @@ func deployPlugin(name string) (returnErr error) {
 		return err
 	}
 	defer source.Close()
-	game, err := os.OpenRoot(consts.GamePath)
-	if err != nil {
-		return err
-	}
-	defer game.Close()
+	game := tx.root
 	if err := checkManagedPluginConflicts(state, meta, files, source, game); err != nil {
 		return err
 	}
-	tx, err := newPluginFileTransaction(game)
-	if err != nil {
-		return err
-	}
-	defer tx.finish(&returnErr)
 	record := PluginConfig{Name: name, DeploymentID: uuid.NewString(), DeploymentMode: "loose", Files: []string{}}
 	if meta.Type == "nut" {
 		record.DeploymentMode = "vpk"
@@ -239,16 +279,20 @@ func deployPlugin(name string) (returnErr error) {
 		}
 	}
 	state.Enabled = append(state.Enabled, record)
-	return state.save()
+	return nil
 }
 
-func undeployPlugin(name string) (returnErr error) {
-	defer acquirePluginOperation()()
+func undeployPlugin(name string) error {
+	return withPluginFileTransaction(func(state *pluginState, tx *pluginFileTransaction) error {
+		if err := undeployPluginFiles(state, tx, name); err != nil {
+			return err
+		}
+		return state.save()
+	})
+}
+
+func undeployPluginFiles(state *pluginState, tx *pluginFileTransaction, name string) error {
 	if err := validatePluginName(name); err != nil {
-		return err
-	}
-	state, err := readPluginState()
-	if err != nil {
 		return err
 	}
 	index := -1
@@ -265,16 +309,7 @@ func undeployPlugin(name string) (returnErr error) {
 	if p.DeploymentMode != "" && p.DeploymentMode != "loose" && p.DeploymentMode != "vpk" {
 		return fmt.Errorf("未知插件部署方式: %s", p.DeploymentMode)
 	}
-	game, err := os.OpenRoot(consts.GamePath)
-	if err != nil {
-		return err
-	}
-	defer game.Close()
-	tx, err := newPluginFileTransaction(game)
-	if err != nil {
-		return err
-	}
-	defer tx.finish(&returnErr)
+	game := tx.root
 	preserveConfig := false
 	if m := state.metadata(name); m != nil {
 		preserveConfig = m.Type == "nut"
@@ -287,26 +322,35 @@ func undeployPlugin(name string) (returnErr error) {
 		}
 		files = []string{p.VPKFile}
 	}
+	// Generated files are absent from Files. Keep them when another active
+	// SMX or EMS directory still claims them, just like bundled shared files.
+	referenced := make(map[string]bool)
+	ems := make(map[string]bool)
+	for _, other := range state.Enabled {
+		if other.Name == name {
+			continue
+		}
+		for _, f := range slices.Concat(other.Files, other.ConfigFiles) {
+			key := normalizeRelPath(f)
+			referenced[key] = true
+			if dir := emsDirectory(key); dir != "" {
+				ems[dir] = true
+			}
+		}
+		for file := range deployedPluginConfigClaims(other) {
+			referenced[sourceModConfigDir+"/"+strings.ToLower(file)] = true
+		}
+	}
 	for _, filename := range files {
 		file, err := cleanPluginPath(filename)
 		if err != nil {
 			return err
 		}
-		if preserveConfig && isLooseNUTFile(file) {
+		if (preserveConfig && isLooseNUTFile(file)) || tx.sharedConfig(file) {
 			continue
 		}
-		shared := false
-		for _, other := range state.Enabled {
-			if other.Name == name {
-				continue
-			}
-			for _, f := range append(append([]string{}, other.Files...), other.ConfigFiles...) {
-				if normalizeRelPath(f) == normalizeRelPath(file) {
-					shared = true
-				}
-			}
-		}
-		if shared {
+		key := normalizeRelPath(file)
+		if referenced[key] || (ems[emsDirectory(key)] && isTextPluginConfig(file)) {
 			continue
 		}
 		if _, err := game.Lstat(file); errors.Is(err, os.ErrNotExist) {
@@ -320,7 +364,7 @@ func undeployPlugin(name string) (returnErr error) {
 		}
 	}
 	state.Enabled = append(state.Enabled[:index], state.Enabled[index+1:]...)
-	return state.save()
+	return nil
 }
 
 func hashPluginFile(root *os.Root, p string) ([32]byte, error) {

@@ -18,7 +18,7 @@ func TestExecPluginConfigPermissionAndResponse(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	originalExec, originalAudit := execPluginConfig, enqueueAuditLog
 	t.Cleanup(func() { execPluginConfig, enqueueAuditLog = originalExec, originalAudit })
-	const body = `{"plugin_name":"Example","config_name":"mode options.cfg","updates":{"example":"unsaved"}}`
+	const body = `{"plugin_name":"Example","config_name":"mode options.cfg","expected_revision":"id","updates":{"example":"unsaved"}}`
 	for _, tc := range []struct {
 		name, role, body string
 		err              error
@@ -27,6 +27,8 @@ func TestExecPluginConfigPermissionAndResponse(t *testing.T) {
 	}{
 		{"guest", middlewares.RoleGuest, body, nil, http.StatusForbidden, 0},
 		{"missing-name", middlewares.RoleAdmin, `{"config_name":"mode options.cfg"}`, nil, http.StatusBadRequest, 0},
+		{"missing-version", middlewares.RoleAdmin, `{"plugin_name":"Example","config_name":"mode options.cfg"}`, nil, http.StatusBadRequest, 0},
+		{"stale", middlewares.RoleAdmin, body, logic.ErrPluginConfigConflict, http.StatusConflict, 1},
 		{"success", middlewares.RoleAdmin, body, nil, http.StatusOK, 1},
 		{"invalid", middlewares.RoleAdmin, body, logic.ErrInvalidPluginConfigExec, http.StatusBadRequest, 1},
 		{"missing", middlewares.RoleAdmin, body, logic.ErrPluginConfigExecUnavailable, http.StatusNotFound, 1},
@@ -39,9 +41,9 @@ func TestExecPluginConfigPermissionAndResponse(t *testing.T) {
 			var audits []model.AuditLog
 			enqueueAuditLog = func(entry model.AuditLog) { audits = append(audits, entry) }
 			calls := 0
-			execPluginConfig = func(pluginName, fileName string) (string, error) {
+			execPluginConfig = func(pluginName, fileName, revision string) (string, error) {
 				calls++
-				if pluginName != "Example" || fileName != "mode options.cfg" {
+				if pluginName != "Example" || fileName != "mode options.cfg" || revision != "id" {
 					t.Errorf("unexpected identifiers: %q / %q", pluginName, fileName)
 				}
 				return "output from server", tc.err
