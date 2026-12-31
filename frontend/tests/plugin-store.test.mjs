@@ -89,6 +89,18 @@ test('manual upload submits each selection once, refreshes after partial failure
   assert.deepEqual(errors, []);
 });
 
+test('store lists the official mirror, direct access and the six accelerators in order', (t) => {
+  const { proxyOptions } = setup(t);
+  const hosts = [
+    'hk.gh-proxy.org', 'v4.gh-proxy.org', 'gh.acmsz.top', 'ghproxy.io', 'gh-proxy.com', 'ghproxy.net',
+  ];
+  assert.deepEqual(Array.from(proxyOptions, ({ label, value }) => [label, value]), [
+    ['官方镜像 laoyutang.cn（仅官方仓库）', officialProxy],
+    ['GitHub 直连', 'direct'],
+    ...hosts.map(host => [host, `https://${host}/`]),
+  ]);
+});
+
 test('Hong Kong preset migrates and persists only the old root preset', (t) => {
   for (const old of ['https://hk.gh-proxy.com/', 'https://hk.gh-proxy.com']) {
     const state = setup(t, old);
@@ -98,8 +110,9 @@ test('Hong Kong preset migrates and persists only the old root preset', (t) => {
     assert.ok(!state.proxyOptions.some(({ value }) => value.startsWith('https://hk.gh-proxy.com/')));
   }
   for (const url of [
-    hongKongProxy, 'https://gh-proxy.laoyutang.cn/', 'https://gh.dpik.top/', 'https://gh-proxy.com/',
-    'https://ghfast.top/', 'https://hk.gh-proxy.com/custom/', 'https://hk.gh-proxy.com.example/',
+    hongKongProxy, officialProxy, 'https://gh-proxy.com/',
+    'https://gh.dpik.top/custom/', 'https://ghfast.top:8443/', 'https://ghfast.top.example/',
+    'https://hk.gh-proxy.com/custom/', 'https://hk.gh-proxy.com.example/',
     'https://example.org/a/hk.gh-proxy.com/', 'https://custom.example:8443/github/',
   ]) {
     const state = setup(t, url);
@@ -108,14 +121,37 @@ test('Hong Kong preset migrates and persists only the old root preset', (t) => {
   }
 });
 
-test('removed accelerator is cleared and no longer selected', (t) => {
-  for (const old of ['https://gh.llkk.cc/', 'https://gh.llkk.cc', 'gh.llkk.cc']) {
-    const state = setup(t, old);
-    assert.equal(state.selectedProxy.value.length, 0);
-    assert.equal(state.getCurrentStoreProxy(), officialProxy);
-    assert.equal(state.storage.has(proxyKey), false);
-    assert.ok(!state.proxyOptions.some(({ value }) => value.includes('gh.llkk.cc')));
+test('retired presets revert to the repository default without saving a replacement', (t) => {
+  for (const host of ['gh.llkk.cc', 'gh.dpik.top', 'ghfast.top']) {
+    for (const old of [`https://${host}/`, `https://${host}`, host]) {
+      for (const repo of [undefined, 'owner/custom']) {
+        const state = setup(t, old, repo);
+        assert.equal(state.selectedProxy.value.length, 0);
+        assert.equal(state.getCurrentStoreProxy(), repo ? '' : officialProxy);
+        assert.equal(state.storage.has(proxyKey), false);
+      }
+    }
   }
+});
+
+test('a saved accelerator is reused for refresh, download and README on a custom repository', async (t) => {
+  const state = setup(t);
+  const proxy = 'https://v4.gh-proxy.org/';
+  state.selectedProxy.value = [proxy];
+  const page = setup(t, state.storage.get(proxyKey), 'owner/custom');
+  const requests = [];
+  page.api.postJson = async (path, body) => {
+    requests.push([path, body.repo, body.proxy_url]);
+    return Response.json(path.endsWith('/download') ? { ...body, status: 'pending' } : []);
+  };
+  await page.fetchStorePlugins(true);
+  await page.downloadFromStore({ name: 'Test', size: 1024 });
+  await page.api.getPluginReadme('Test', true, page.getCurrentStoreProxy(), 'owner/custom');
+  assert.deepEqual(requests, [
+    ['/plugins/store/list', 'owner/custom', proxy],
+    ['/plugins/store/download', 'owner/custom', proxy],
+    ['/plugins/readme', 'owner/custom', proxy],
+  ]);
 });
 
 test('legacy credentials stay unused in setup, listing, download and README', async (t) => {
