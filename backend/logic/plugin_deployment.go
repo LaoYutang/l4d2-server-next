@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -164,6 +165,12 @@ func deployPlugin(name string) (returnErr error) {
 	meta, files, err := refreshPluginMetadata(state, name)
 	if err != nil {
 		return fmt.Errorf("识别插件失败: %w", err)
+	}
+	if meta.Type != "nut" {
+		files = slices.DeleteFunc(files, func(p string) bool {
+			ext := strings.ToLower(path.Ext(p))
+			return ext == ".sp" || ext == ".inc"
+		})
 	}
 	source, err := openPluginRoot(name)
 	if err != nil {

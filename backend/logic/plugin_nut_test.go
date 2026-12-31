@@ -236,7 +236,8 @@ func TestNUTVPKContentAndExternalConfigs(t *testing.T) {
 	files := map[string]string{
 		"scripts/vscripts/mapspawn_addon.nut": "IncludeScript(\"demo/main\")",
 		"scripts/vscripts/demo/main.nut":      "FileToString(\"demo/settings.cfg\")",
-		"materials/demo.vmt":                  "material", "asset_without_extension": "data", ".asset": "hidden asset",
+		"src/demo.Sp":                         "source", "src/demo.INC": "include", "ems/demo/external.inc": "external",
+		"materials/demo.vmt": "material", "asset_without_extension": "data", ".asset": "hidden asset",
 		"cfg/demo.cfg": "default", "ems/demo/settings.cfg": "settings", "ems/demo/state.json": "{}", "scripts/vscripts/demo/custom.cfg": "custom",
 	}
 	putPlugin(t, store, "Demo", files)
@@ -304,7 +305,8 @@ func TestNUTVPKContentAndExternalConfigs(t *testing.T) {
 func TestNUTConflictsAndGlobalEntries(t *testing.T) {
 	store, game := setupPluginTestPaths(t)
 	for name, files := range map[string]map[string]string{
-		"A":     {"scripts/vscripts/mapspawn_addon.nut": "a", "scripts/vscripts/common.nut": "shared"},
+		"A":     {"scripts/vscripts/mapspawn_addon.nut": "a", "scripts/vscripts/common.nut": "shared", "src/demo.inc": "nut"},
+		"SM":    {"addons/sourcemod/plugins/demo.smx": "smx", "src/demo.INC": "different"},
 		"B":     {"scripts/vscripts/mapspawn_addon.nut": "b", "scripts/vscripts/common.nut": "shared"},
 		"C":     {"scripts/vscripts/common.nut": "different"},
 		"Mixed": {"scripts/vscripts/common.nut": "different", "addons/sourcemod/plugins/m.smx": "smx"},
@@ -316,6 +318,9 @@ func TestNUTConflictsAndGlobalEntries(t *testing.T) {
 	}
 	if err := EnablePlugin("B"); err != nil {
 		t.Fatalf("distinct addon global entries should coexist: %v", err)
+	}
+	if err := EnablePlugin("SM"); err != nil {
+		t.Fatalf("skipped source should not conflict with a VPK entry: %v", err)
 	}
 	before := mustReadPluginFile(t, getConfigPath())
 	for _, name := range []string{"C", "Mixed"} {
