@@ -529,7 +529,7 @@ prune_dangling_images() {
 
 # 使用容器内的回环地址，避免宿主机端口映射、访问控制或 HTTP 代理影响探测。
 verify_manager() {
-    local service="$1" container="$2" expected="$3" state reply attempt
+    local service="$1" container="$2" expected="$3" state reply attempt max_attempts=10
     local version_pattern='^\{[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([^"[:space:]]+)"[[:space:]]*\}$'
 
     state=$(docker inspect --format '{{.State.Status}} {{.Image}}' "$container") ||
@@ -537,13 +537,17 @@ verify_manager() {
     [[ "$state" == "running $expected" ]] ||
         fatal_error "[$service] 未运行或镜像不匹配（实际 $state，目标 $expected），已跳过镜像清理。"
 
-    for ((attempt=1; attempt<=10; attempt++)); do
-        if reply=$(docker exec "$container" busybox wget -Y off -q -T 2 -O - --post-data='' \
-            http://127.0.0.1:27020/getVersion) && [[ "$reply" =~ $version_pattern ]]; then
+    for ((attempt=1; attempt<=max_attempts; attempt++)); do
+        if reply=$(
+            # 面板启动时可能暂时拒绝连接，仅保留最后一次探测的原始错误。
+            (( attempt == max_attempts )) || exec 2>/dev/null
+            docker exec "$container" busybox wget -Y off -q -T 2 -O - --post-data='' \
+                http://127.0.0.1:27020/getVersion
+        ) && [[ "$reply" =~ $version_pattern ]]; then
             print_success "[$service] 已就绪，版本 ${BASH_REMATCH[1]}"
             return 0
         fi
-        (( attempt == 10 )) || sleep 1
+        (( attempt == max_attempts )) || sleep 1
     done
     fatal_error "[$service] 未通过 /getVersion 就绪检查，已跳过镜像清理。请检查容器日志。"
 }
