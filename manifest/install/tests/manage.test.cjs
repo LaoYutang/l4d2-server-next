@@ -20,7 +20,7 @@ id() { printf '%s\n' "$TEST_UID"; }
 clear() { printf 'TRACE_CLEAR\n'; }
 print_banner() { :; }
 print_menu_item() { printf 'MENU %s %s\n' "$1" "$2"; }
-sleep() { MOCK_RETRIED=1; }
+sleep() { MOCK_RETRIES=$((MOCK_RETRIES + 1)); }
 create_symlinks() { printf 'MOCK_SYMLINKS\n'; }
 install_docker() { printf 'UNEXPECTED_INSTALL\n' >&2; exit 97; }
 curl() { printf 'UNEXPECTED_NETWORK\n' >&2; exit 97; }
@@ -147,9 +147,12 @@ docker() {
             elif [[ "$4" == id-l4d2-7-manager ]]; then echo 'running sha256:second'
             else echo 'running sha256:first'; fi ;;
         'exec id-'*' busybox wget -Y off -q -T 2 -O - --post-data= http://127.0.0.1:27020/getVersion')
-            if [[ "$TEST_FAILURE" == startup && -z "$MOCK_RETRIED" ]]; then return 1; fi
+            if [[ "$TEST_FAILURE" == timeout || ( "$TEST_FAILURE" == startup && -z "$MOCK_RETRIES" ) ||
+                  ( "$TEST_FAILURE" == late_startup && "$2" == id-l4d2-1-manager && "$MOCK_RETRIES" -lt 9 ) ]]; then
+                printf "wget: can't connect to remote host (127.0.0.1): Connection refused (attempt %d)\n" "$((MOCK_RETRIES + 1))" >&2
+                return 1
+            fi
             if [[ "$TEST_FAILURE" == invalid_version && "$2" == id-l4d2-7-manager ]]; then echo '{"version":""}'
-            elif [[ "$TEST_FAILURE" == timeout ]]; then return 1
             else echo '{"version":"v1.0.0"}'; fi ;;
         'image prune -f') [[ "$TEST_FAILURE" != prune ]] ;;
         'context inspect --format '*) printf 'unix:///var/run/docker.sock\n' ;;
@@ -897,6 +900,7 @@ test('8 never treats EOF as a confirmation', () => {
 test('8 runs unattended after one y, even when the image is unchanged', () => {
   const result = updateMenu();
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
   assert.match(result.stdout, /已停止的面板也会启动[\s\S]*下载、上传、导入[\s\S]*DOCKER /);
   assert.deepEqual(result.calls, [
     'config --services', 'config --images l4d2-manager', 'pull ' + hubImage,
@@ -949,15 +953,32 @@ for (const [failure, message, deploy] of [
     assert.doesNotMatch(result.stdout, /所有面板已更新|DOCKER image prune/);
     assert.equal(result.calls.some(c => c.startsWith('up ')), deploy);
     if (!deploy || failure === 'up') assert.doesNotMatch(result.stdout, /DOCKER .* ps -q|DOCKER exec/);
-    if (failure === 'timeout') assert.equal(result.calls.filter(c => c.startsWith('exec ')).length, 10);
+    if (failure === 'timeout') {
+      assert.equal(result.calls.filter(c => c.startsWith('exec ')).length, 10);
+      assert.equal((result.stdout + result.stderr).match(/Connection refused/g)?.length, 1);
+      assert.match(result.stderr, /Connection refused \(attempt 10\)[\s\S]*\[l4d2-manager\].*就绪检查.*已跳过镜像清理/);
+    }
   });
 }
 
 test('8 retries a starting panel and only prunes once', () => {
   const result = updateMenu({ failure: 'startup' });
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.doesNotMatch(result.stdout, /Connection refused/);
+  assert.match(result.stdout, /\[l4d2-manager\] 已就绪，版本 v1\.0\.0/);
   assert.equal(result.calls.filter(c => c.startsWith('exec ')).length, 2);
   assert.equal(result.calls.filter(c => c === 'image prune -f').length, 1);
+});
+
+test('8 stays quiet when the second of three panels becomes ready on its last attempt', () => {
+  const result = updateMenu({ names: managerNames, failure: 'late_startup' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.doesNotMatch(result.stdout, /Connection refused/);
+  assert.equal(result.calls.filter(c => c.startsWith('exec id-l4d2-1-manager ')).length, 10);
+  assert.equal(result.stdout.match(/已就绪，版本/g)?.length, 3);
+  assert.equal(result.calls.at(-1), 'image prune -f');
 });
 
 test('8 reports a prune failure separately after a successful update', () => {
