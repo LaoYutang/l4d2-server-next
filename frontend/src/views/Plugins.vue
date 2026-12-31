@@ -143,10 +143,12 @@
   const proxyOptions = [
     { label: '官方镜像 laoyutang.cn（仅官方仓库）', value: officialProxy },
     { label: 'GitHub 直连', value: directChoice },
-    { label: 'gh.dpik.top', value: 'https://gh.dpik.top/' },
-    { label: 'gh-proxy.com', value: 'https://gh-proxy.com/' },
     { label: 'hk.gh-proxy.org', value: hongKongProxy },
-    { label: 'ghfast.top', value: 'https://ghfast.top/' },
+    { label: 'v4.gh-proxy.org', value: 'https://v4.gh-proxy.org/' },
+    { label: 'gh.acmsz.top', value: 'https://gh.acmsz.top/' },
+    { label: 'ghproxy.io', value: 'https://ghproxy.io/' },
+    { label: 'gh-proxy.com', value: 'https://gh-proxy.com/' },
+    { label: 'ghproxy.net', value: 'https://ghproxy.net/' },
   ];
 
   const normalizeStoreProxy = (value: string) => {
@@ -172,7 +174,8 @@
     const proxy = /^https:\/\/hk\.gh-proxy\.com\/?$/i.test(saved.trim())
       ? hongKongProxy
       : normalizeStoreProxy(saved);
-    if (!proxy) {
+    // Reset only retired root presets, preserving custom paths and ports.
+    if (!proxy || /^https:\/\/(?:gh\.dpik\.top|ghfast\.top)\/?$/i.test(proxy)) {
       localStorage.removeItem(proxyStorageKey);
       return null;
     }
